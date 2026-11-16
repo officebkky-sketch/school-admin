@@ -249,3 +249,23 @@ CREATE POLICY "Auth users manage supplies_inventory" ON supplies_inventory FOR A
 
 CREATE POLICY "Public read supplies_transactions" ON supplies_transactions FOR SELECT USING (true);
 CREATE POLICY "Auth users manage supplies_transactions" ON supplies_transactions FOR ALL USING (auth.uid() IS NOT NULL);
+
+-- ตารางระบบคลัง ยืม-คืน ค่าเสื่อมราคา และตรวจนับประจำปี
+ALTER TABLE IF EXISTS stock_transactions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE IF EXISTS annual_audits ENABLE ROW LEVEL SECURITY;
+ALTER TABLE IF EXISTS asset_depreciations ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "Public read stock_transactions" ON stock_transactions;
+DROP POLICY IF EXISTS "Auth users manage stock_transactions" ON stock_transactions;
+CREATE POLICY "Public read stock_transactions" ON stock_transactions FOR SELECT USING (true);
+CREATE POLICY "Auth users manage stock_transactions" ON stock_transactions FOR ALL USING (auth.uid() IS NOT NULL);
+
+DROP POLICY IF EXISTS "Public read annual_audits" ON annual_audits;
+DROP POLICY IF EXISTS "Auth users manage annual_audits" ON annual_audits;
+CREATE POLICY "Public read annual_audits" ON annual_audits FOR SELECT USING (true);
+CREATE POLICY "Auth users manage annual_audits" ON annual_audits FOR ALL USING (auth.uid() IS NOT NULL);
+
+DROP POLICY IF EXISTS "Public read asset_depreciations" ON asset_depreciations;
+DROP POLICY IF EXISTS "Auth users manage asset_depreciations" ON asset_depreciations;
+CREATE POLICY "Public read asset_depreciations" ON asset_depreciations FOR SELECT USING (true);
+CREATE POLICY "Auth users manage asset_depreciations" ON asset_depreciations FOR ALL USING (auth.uid() IS NOT NULL);
