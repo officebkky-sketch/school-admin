@@ -5,10 +5,13 @@ import { uploadFileToDrive, deleteFileFromDrive, uploadToSupabase, deleteFromSup
 import { useAuth } from '../contexts/AuthContext';
 import { sendLineNotification, sendInteractiveFlexMessage, sendBulkFlexCarousel } from '../lib/lineNotify';
 import { sendTelegramNotification, getVercelBaseUrl, escapeHtml } from '../lib/telegramNotify';
-import { applyDigitalStamps } from '../lib/pdfService';
+import { applyDigitalStamps, getDefaultStampPlacements, resolveDirectorPlacementFromRemark } from '../lib/pdfService';
+import type { DocumentStampPlacements } from '../lib/pdfService';
 import { summarizeDocument } from '../lib/aiService';
 import { formatDateDMY } from '../lib/dateUtils';
 import Modal from '../components/Modal';
+import PdfStampPlacer from '../components/PdfStampPlacer';
+import EndorsementQuickBank from '../components/EndorsementQuickBank';
 import { DocVerificationBadge, DocVerificationCard } from '../components/DocVerificationCard';
 
 import { 
@@ -24,7 +27,9 @@ import {
   UserCheck,
   Send,
   Sparkles,
-  Shield
+  Shield,
+  Crosshair,
+  Eye
 } from 'lucide-react';
 
 const toArabic = (str: string) => {
@@ -46,8 +51,15 @@ export default function IncomingDocs() {
   const [isSaving, setIsSaving] = useState(false);
   const [teachers, setTeachers] = useState<any[]>([]);
   const [selectedDoc, setSelectedDoc] = useState<any>(null);
+  const [stampPlacements, setStampPlacements] = useState<DocumentStampPlacements>(() => getDefaultStampPlacements(1, 1));
+  const [assignPlacements, setAssignPlacements] = useState<DocumentStampPlacements>(() => getDefaultStampPlacements(1, 1));
+  const [showNewPdfPlacer, setShowNewPdfPlacer] = useState(true);
+  const [showAssignPdfPlacer, setShowAssignPdfPlacer] = useState(true);
+  const [dirSettings, setDirSettings] = useState<{ school_name?: string; director_name?: string; director_signature_url?: string } | null>(null);
 
   const openNewDocModal = async () => {
+    setStampPlacements(getDefaultStampPlacements(1, 1));
+    setShowNewPdfPlacer(true);
     setIsModalOpen(true);
     const currentYear = new Date().getFullYear() + 543;
     try {
@@ -111,8 +123,15 @@ export default function IncomingDocs() {
 
   useEffect(() => { 
     fetchDocs(); 
-
     fetchTeachers();
+    supabase
+      .from('settings')
+      .select('school_name, director_name, director_signature_url')
+      .limit(1)
+      .maybeSingle()
+      .then(({ data }) => {
+        if (data) setDirSettings(data);
+      });
   }, []);
 
   async function fetchDocs(yearToFetch = selectedYear) {
@@ -181,6 +200,9 @@ export default function IncomingDocs() {
             : '';
           const directorPosition = schoolLabel ? `ผู้อำนวยการ${schoolLabel}` : 'ผู้อำนวยการโรงเรียน';
 
+          const dirPos = assignPlacements.director;
+          const resolvedDirPage = dirPos?.pageNumber || assignForm.stamp_page;
+
           console.log('Applying Director Stamp...');
           const stampedBytes = await applyDigitalStamps(
             pdfBuffer,
@@ -192,7 +214,10 @@ export default function IncomingDocs() {
               position: directorPosition,
               date: new Date().toISOString().split('T')[0],
               signatureUrl: setts?.director_signature_url,
-              pageNumber: assignForm.stamp_page // User selected page
+              pageNumber: resolvedDirPage,
+              xPercent: dirPos?.xPercent,
+              yPercent: dirPos?.yPercent,
+              widthPercent: dirPos?.widthPercent,
             }
           );
 
@@ -203,10 +228,22 @@ export default function IncomingDocs() {
           console.log('Uploading FINAL document to Google Drive...');
           const gDriveUrl = await uploadFileToDrive(finalFile, 'incoming', finalFileName.replace('.pdf', ''), selectedDoc.doc_date);
           
+          let nextRemarkPayload: Record<string, any> = {};
+          try {
+            if (selectedDoc.remark) {
+              nextRemarkPayload = typeof selectedDoc.remark === 'object' ? { ...selectedDoc.remark } : JSON.parse(selectedDoc.remark);
+            }
+          } catch { /* ignore invalid remark JSON */ }
+          if (dirPos) {
+            nextRemarkPayload.director_pos = { ...dirPos, pageNumber: resolvedDirPage };
+            nextRemarkPayload.director_stamp_page = resolvedDirPage;
+          }
+
           console.log('Updating database with final Google Drive link and status...');
           await supabase.from('incoming_docs').update({ 
             file_url: gDriveUrl,
-            status: 'assigned' 
+            status: 'assigned',
+            ...(Object.keys(nextRemarkPayload).length > 0 ? { remark: JSON.stringify(nextRemarkPayload) } : {})
           }).eq('id', selectedDoc.id);
           
           // If it was on Supabase, try to clean up
@@ -370,6 +407,7 @@ export default function IncomingDocs() {
       setIsAssignModalOpen(false);
       resetForm();
       fetchDocs();
+      window.dispatchEvent(new Event('refresh-saraban-badges'));
     } catch (err: any) {
       alert('ดำเนินการไม่สำเร็จ: ' + err.message);
     } finally {
@@ -386,7 +424,7 @@ export default function IncomingDocs() {
       await supabase.from('doc_assignments').delete().eq('doc_id', id);
 
       // 2. ลบไฟล์เอกสารใน Google Drive หรือ Supabase Storage
-      const { data: doc } = await supabase.from('incoming_docs').select('file_url, attachment_urls').eq('id', id).maybeSingle();
+      const { data: doc } = await supabase.from('incoming_docs').select('file_url, attachment_urls, remark').eq('id', id).maybeSingle();
       if (doc) {
         if (doc.file_url && typeof doc.file_url === 'string') {
           if (doc.file_url.includes('drive.google.com')) await deleteFileFromDrive(doc.file_url);
@@ -395,6 +433,13 @@ export default function IncomingDocs() {
              if (path) await deleteFromSupabase('temp_docs', path);
           }
         }
+        try {
+          const extra = doc.remark ? (typeof doc.remark === 'object' ? doc.remark : JSON.parse(doc.remark)) : null;
+          if (extra?.original_file_url && typeof extra.original_file_url === 'string' && extra.original_file_url.includes('supabase.co')) {
+            const origPath = extra.original_file_url.split('/').pop()?.split('?')[0];
+            if (origPath) await deleteFromSupabase('temp_docs', origPath);
+          }
+        } catch { /* ignore invalid remark JSON */ }
         if (Array.isArray(doc.attachment_urls)) {
           for (const url of doc.attachment_urls) {
             if (url && typeof url === 'string' && url.includes('drive.google.com')) {
@@ -408,6 +453,7 @@ export default function IncomingDocs() {
       if (error) throw error;
       alert(`ลบ ${docDesc} เรียบร้อยแล้วค่ะ`);
       fetchDocs();
+      window.dispatchEvent(new Event('refresh-saraban-badges'));
     } catch (err: any) {
       alert('ลบไม่สำเร็จ: ' + err.message);
     }
@@ -438,6 +484,7 @@ export default function IncomingDocs() {
       setSelectedDocToAttach(null);
       setAttachFile(null);
       fetchDocs();
+      window.dispatchEvent(new Event('refresh-saraban-badges'));
     } catch (err: any) {
       alert('แนบไฟล์ไม่สำเร็จ: ' + err.message);
     } finally {
@@ -452,6 +499,10 @@ export default function IncomingDocs() {
       const sanitized = formData.subject.replace(/[\/\\?%*:|"<>]/g, '-').slice(0, 50);
       const prefix = `${formData.doc_number}_เรื่อง_${sanitized}`;
       let file_url = '';
+      let original_file_url = '';
+      const receiptPlacement = stampPlacements.receipt || getDefaultStampPlacements(1, formData.stamp_page).receipt!;
+      const proposalPlacement = stampPlacements.proposal || getDefaultStampPlacements(formData.stamp_page, formData.stamp_page).proposal!;
+      const resolvedProposalPage = proposalPlacement.pageNumber || formData.stamp_page || 1;
 
       if (mainFile) {
         let fileToStaging = mainFile;
@@ -466,14 +517,22 @@ export default function IncomingDocs() {
                 docNumber: formData.doc_number, 
                 date: formData.doc_date, 
                 time: timeStr,
-                pageNumber: formData.stamp_page 
+                urgency: formData.urgency,
+                pageNumber: receiptPlacement.pageNumber || 1,
+                xPercent: receiptPlacement.xPercent,
+                yPercent: receiptPlacement.yPercent,
+                widthPercent: receiptPlacement.widthPercent,
               },
               { 
                 summary: proposalData.summary || 'โปรดดูรายละเอียดตามหนังสือ', 
                 proposal: proposalData.proposal, 
                 signer: profile?.display_name || 'เจ้าหน้าที่ธุรการ', 
                 date: formData.doc_date,
-                signatureUrl: profile?.signature_url 
+                signatureUrl: profile?.signature_url,
+                pageNumber: resolvedProposalPage,
+                xPercent: proposalPlacement.xPercent,
+                yPercent: proposalPlacement.yPercent,
+                widthPercent: proposalPlacement.widthPercent,
               }
             );
             fileToStaging = new File([stamped as any], mainFile.name, { type: 'application/pdf' });
@@ -483,8 +542,20 @@ export default function IncomingDocs() {
         console.log('Uploading to Supabase Staging...');
         // ตั้งชื่อไฟล์เป็นภาษาอังกฤษเพื่อป้องกันปัญหา Invalid Key จากชื่อไฟล์ภาษาไทยใน Supabase
         const fileExt = mainFile.name.split('.').pop() || 'pdf';
-        const tempPath = `temp_${Date.now()}.${fileExt}`;
-        file_url = await uploadToSupabase(fileToStaging, 'temp_docs', tempPath);
+        const ts = Date.now();
+        const tempPath = `temp_${ts}.${fileExt}`;
+        const origPath = `orig_${ts}.${fileExt}`;
+        const [stagedUrl, origUrl] = await Promise.all([
+          uploadToSupabase(fileToStaging, 'temp_docs', tempPath),
+          mainFile.type === 'application/pdf'
+            ? uploadToSupabase(mainFile, 'temp_docs', origPath).catch(origErr => {
+                console.warn('Original PDF backup staging failed (non-fatal):', origErr);
+                return '';
+              })
+            : Promise.resolve('')
+        ]);
+        file_url = stagedUrl;
+        original_file_url = origUrl;
       }
 
       const att_urls = [];
@@ -512,7 +583,11 @@ export default function IncomingDocs() {
         sender_doc_date: formData.sender_doc_date,
         proposal_summary: proposalData.summary,
         proposal_text: proposalData.proposal,
-        stamp_page: formData.stamp_page, // เก็บเลขหน้าประทับเสนอ
+        stamp_page: resolvedProposalPage, // เก็บเลขหน้าประทับเสนอ
+        original_file_url: original_file_url || null,
+        receipt_pos: { ...receiptPlacement, pageNumber: receiptPlacement.pageNumber || 1 },
+        proposal_pos: { ...proposalPlacement, pageNumber: resolvedProposalPage },
+        director_pos: stampPlacements.director || null,
         suggested_teacher_id: suggestedTeacherId || null,
         suggested_teacher_name: suggestedTeacherName || null,
         suggested_reason: suggestedReason || null
@@ -552,6 +627,7 @@ export default function IncomingDocs() {
       setIsModalOpen(false);
       resetForm();
       fetchDocs();
+      window.dispatchEvent(new Event('refresh-saraban-badges'));
       setIsSaving(false);
 
       let lineNotifyStatus = '';
@@ -721,6 +797,7 @@ export default function IncomingDocs() {
       // 2. Instant Optimistic UI: ปรับสถานะบนหน้าจอทันที (เปลี่ยนเป็น 'รอ ผอ. เกษียณ' เสี้ยววินาที)
       setDocs(prev => prev.map(d => targetIds.includes(d.id) ? { ...d, status: 'pending' } : d));
       setSelectedHoldingIds([]);
+      window.dispatchEvent(new Event('refresh-saraban-badges'));
       setIsSaving(false);
 
       // 3. เตรียมข้อมูล Carousel และ Telegram สำหรับส่งแจ้งเตือนแบบคู่ขนาน (Concurrent Dispatch)
@@ -862,6 +939,10 @@ export default function IncomingDocs() {
     setMainFile(null);
     setAttachments([]);
     setAssignForm({ teacher_id: '', instruction: '', stamp_page: 1, suggested_reason: '' });
+    setStampPlacements(getDefaultStampPlacements(1, 1));
+    setAssignPlacements(getDefaultStampPlacements(1, 1));
+    setShowNewPdfPlacer(true);
+    setShowAssignPdfPlacer(true);
     setIsHolding(false);
     setIsScanningAI(false);
     setAiConfidence(null);
@@ -1251,10 +1332,29 @@ export default function IncomingDocs() {
                   <td className="px-6 py-4 text-center">
                     <div className="flex justify-center gap-1.5">
                       {doc.file_url && (
-                        <a href={doc.file_url} target="_blank" className="w-8 h-8 rounded-lg bg-green-50 text-brand-primary flex items-center justify-center hover:bg-green-100 transition-colors">
+                        <a href={doc.file_url} target="_blank" title="เปิดดูหนังสือรับ (ฉบับประทับตรา)" className="w-8 h-8 rounded-lg bg-green-50 text-brand-primary flex items-center justify-center hover:bg-green-100 transition-colors">
                           <FileText size={16} />
                         </a>
                       )}
+                      {(() => {
+                        try {
+                          const extra = doc.remark ? (typeof doc.remark === 'object' ? doc.remark : JSON.parse(doc.remark)) : null;
+                          if (extra?.original_file_url) {
+                            return (
+                              <a
+                                href={extra.original_file_url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                title="ดูไฟล์ต้นฉบับ (ก่อนประทับตรา)"
+                                className="w-8 h-8 rounded-lg bg-slate-100 text-slate-600 flex items-center justify-center hover:bg-slate-200 transition-colors"
+                              >
+                                <Eye size={14} />
+                              </a>
+                            );
+                          }
+                        } catch { /* ignore invalid remark JSON */ }
+                        return null;
+                      })()}
                       {(Array.isArray(doc.attachment_urls)
                         ? doc.attachment_urls
                         : (() => { try { const p = JSON.parse(doc.attachment_urls); return Array.isArray(p) ? p : []; } catch { return []; } })()
@@ -1289,16 +1389,27 @@ export default function IncomingDocs() {
                       {doc.status === 'pending' && isDirector && (
                         <button onClick={() => { 
                           setSelectedDoc(doc); 
-                          let prevStampPage = 1;
                           let initialTeacherId = doc.suggested_assignee_id || '';
                           let initialInstruction = 'มอบดำเนินการตามภารกิจ';
                           let suggestedReason = '';
+                          const defaults = getDefaultStampPlacements(1, 1);
+                          let nextReceiptPos = defaults.receipt;
+                          let nextProposalPos = defaults.proposal;
+                          const nextDirectorPos = resolveDirectorPlacementFromRemark(doc.remark, 1);
+                          const prevStampPage = nextDirectorPos.pageNumber || 1;
 
                           if (doc.remark) {
                             try {
                               const extra = typeof doc.remark === 'object' ? doc.remark : JSON.parse(doc.remark);
                               if (extra && extra.stamp_page) {
-                                prevStampPage = parseInt(extra.stamp_page) || 1;
+                                const propPg = parseInt(extra.stamp_page) || 1;
+                                nextProposalPos = { ...defaults.proposal, pageNumber: propPg };
+                              }
+                              if (extra?.receipt_pos) {
+                                nextReceiptPos = { ...defaults.receipt, ...extra.receipt_pos };
+                              }
+                              if (extra?.proposal_pos) {
+                                nextProposalPos = { ...defaults.proposal, ...extra.proposal_pos };
                               }
                               if (!initialTeacherId && extra?.suggested_teacher_id) {
                                 initialTeacherId = extra.suggested_teacher_id;
@@ -1314,6 +1425,12 @@ export default function IncomingDocs() {
                             initialInstruction = `มอบดำเนินการ (กำหนดส่งภายในวันที่ ${dlStr})`;
                           }
 
+                          setAssignPlacements({
+                            receipt: nextReceiptPos,
+                            proposal: nextProposalPos,
+                            director: nextDirectorPos,
+                          });
+                          setShowAssignPdfPlacer(true);
                           setAssignForm({ 
                             teacher_id: initialTeacherId, 
                             instruction: initialInstruction, 
@@ -1349,295 +1466,471 @@ export default function IncomingDocs() {
       </div>
 
 
-      <Modal isOpen={isModalOpen} onClose={() => setIsModalOpen(false)} title="ลงรับหนังสือใหม่ (Smart Saraban)">
+      <Modal
+        isOpen={isModalOpen}
+        onClose={() => setIsModalOpen(false)}
+        title="ลงรับหนังสือใหม่ (Smart Saraban)"
+        size={showNewPdfPlacer && !isReserveMode && mainFile?.type === 'application/pdf' ? '4xl' : '2xl'}
+      >
         <form onSubmit={handleSave} className="space-y-6">
-          <div className="bg-amber-50/80 p-4 rounded-2xl border border-amber-200">
-            <label className="flex items-center gap-2.5 cursor-pointer">
-              <input 
-                type="checkbox" 
-                checked={isReserveMode} 
-                onChange={e => setIsReserveMode(e.target.checked)} 
-                className="w-4 h-4 text-amber-600 rounded focus:ring-amber-500"
-              />
-              <div>
-                <span className="text-xs font-bold text-amber-900 block">🟡 จองเลขไว้ก่อน (ยังไม่มีไฟล์เอกสาร)</span>
-                <span className="text-[10px] font-medium text-amber-700 block">เลือกหากต้องการขอเลขไว้ล่วงหน้าเพื่อนำไปพิมพ์เอกสาร สามารถแนบไฟล์ทีหลังได้</span>
-              </div>
-            </label>
-          </div>
-
-          {/* 1. ส่วนอัปโหลดเอกสาร (ย้ายขึ้นบนสุดเพื่อให้ AI สแกน Auto-fill ทันที) */}
-          {!isReserveMode && (
-            <div className="p-4 bg-gradient-to-r from-purple-50 via-indigo-50/40 to-blue-50/30 rounded-2xl border-2 border-purple-200/80 space-y-4">
-              <div className="flex justify-between items-center">
-                <div className="flex items-center gap-2">
-                  <Sparkles size={16} className="text-purple-600 animate-pulse" />
-                  <h4 className="text-xs font-black text-purple-900 uppercase tracking-wide">1. อัปโหลดหนังสือนำ (AI Auto-Scan)</h4>
+          <div className={showNewPdfPlacer && !isReserveMode && mainFile?.type === 'application/pdf' ? 'grid grid-cols-1 lg:grid-cols-12 gap-5 items-start' : 'space-y-6'}>
+            {showNewPdfPlacer && !isReserveMode && mainFile?.type === 'application/pdf' && (
+              <div className="lg:col-span-6 space-y-2 lg:sticky lg:top-0">
+                <div className="flex items-center justify-between px-1">
+                  <span className="text-[11px] font-black text-indigo-700 flex items-center gap-1.5">
+                    <Crosshair size={14} /> ลากและปรับขนาดตำแหน่งตราประทับบน PDF
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowNewPdfPlacer(false)}
+                    className="text-[10px] font-bold text-slate-400 hover:text-slate-700"
+                  >
+                    ซ่อนตัวอย่าง PDF
+                  </button>
                 </div>
-                {isScanningAI ? (
-                  <span className="text-[10px] font-bold text-purple-700 bg-purple-100 px-2.5 py-1 rounded-full animate-pulse flex items-center gap-1.5">
-                    <Loader2 size={12} className="animate-spin" /> ชบากำลังอ่านเอกสาร...
-                  </span>
-                ) : aiConfidence ? (
-                  <span className="text-[10px] font-bold text-emerald-700 bg-emerald-100 px-2.5 py-1 rounded-full flex items-center gap-1">
-                    ✨ AI สกัดสำเร็จ {aiConfidence.count}/{aiConfidence.total} ฟิลด์
-                  </span>
-                ) : null}
-              </div>
-
-              <label className={`block w-full p-4 border-2 border-dashed rounded-2xl text-center cursor-pointer transition-all ${mainFile ? 'border-brand-primary bg-green-50/60 shadow-xs' : 'border-purple-300 bg-white hover:border-purple-500 hover:bg-purple-50/30'}`}>
-                <input 
-                  type="file" 
-                  accept=".pdf" 
-                  className="hidden" 
-                  onChange={e => {
-                    const f = e.target.files?.[0] || null;
-                    setMainFile(f);
-                    if (f) performAIScan(f);
-                  }} 
-                />
-                {mainFile ? (
-                  <div className="flex items-center justify-center gap-2 text-brand-primary font-bold text-sm">
-                    <FileText size={18} /> {mainFile.name}
-                    <span className="text-[10px] text-purple-600 bg-purple-100 px-2 py-0.5 rounded-full ml-2">พร้อมตรวจทาน</span>
-                  </div>
-                ) : (
-                  <div className="space-y-1">
-                    <Upload size={24} className="mx-auto text-purple-400" />
-                    <span className="text-purple-700 text-xs font-bold block">ลากหรือคลิกเลือกไฟล์หนังสือนำ (PDF) เพื่อให้ AI สแกนเติมฟอร์มอัตโนมัติ</span>
-                    <span className="text-slate-400 text-[10px] block">ระบบจะสกัดเลขที่ วันที่ หน่วยงาน สรุป และกำหนดการให้อัตโนมัติ</span>
-                  </div>
-                )}
-              </label>
-
-              {/* แสดงผลและเลือกครูผู้รับผิดชอบที่แนะนำ (ปรับเปลี่ยนได้ทันที) */}
-              <div className="p-3 bg-purple-50/70 rounded-2xl border border-purple-200 space-y-2">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="font-bold text-purple-900 flex items-center gap-1.5">
-                    🧑‍🏫 <b>ผู้รับผิดชอบที่แนะนำ (AI):</b>
-                  </span>
-                  {suggestedTeacherName && (
-                    <span className="text-[10px] font-bold text-purple-700 bg-purple-100 px-2 py-0.5 rounded-md">
-                      {suggestedMatchType === 'history_ai' ? '🎯 ตรงประวัติงานในอดีต' : (suggestedMatchType === 'direct_sop' ? '🎯 ตรงตามภาระงาน SOP' : (suggestedMatchType === 'head_of_dept' ? '👑 หัวหน้าฝ่าย' : 'ตรงตามฝ่ายงาน'))}
-                    </span>
-                  )}
-                </div>
-                <select
-                  className="w-full p-2.5 bg-white border border-purple-200 rounded-xl font-bold text-slate-700 text-xs focus:ring-2 focus:ring-purple-200 focus:border-purple-400"
-                  value={suggestedTeacherId}
-                  onChange={e => {
-                    const selectedId = e.target.value;
-                    setSuggestedTeacherId(selectedId);
-                    const t = teachers.find(item => item.id === selectedId);
-                    setSuggestedTeacherName(t ? `${t.prefix || ''}${t.first_name} ${t.last_name}` : '');
+                <PdfStampPlacer
+                  file={mainFile}
+                  value={stampPlacements}
+                  onChange={next => {
+                    setStampPlacements(next);
+                    const nextPropPg = next.proposal?.pageNumber;
+                    if (nextPropPg && nextPropPg !== formData.stamp_page) {
+                      setFormData(prev => ({ ...prev, stamp_page: nextPropPg }));
+                    }
                   }}
+                  editableKeys={['receipt', 'proposal', 'director']}
+                  receiptPreview={{
+                    docNumber: formData.doc_number || '...',
+                    date: formData.doc_date,
+                    time: new Date().toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit' }),
+                    urgency: formData.urgency,
+                  }}
+                  proposalPreview={{
+                    summary: proposalData.summary || 'สรุปสาระสำคัญ...',
+                    proposal: proposalData.proposal || 'เพื่อโปรดพิจารณา',
+                    signer: profile?.display_name || 'เจ้าหน้าที่ธุรการ',
+                    date: formData.doc_date,
+                    signatureUrl: profile?.signature_url,
+                  }}
+                  directorPreview={{
+                    order: 'คำสั่งการผู้อำนวยการ (วางตำแหน่งล่วงหน้า)',
+                    signer: dirSettings?.director_name || 'ผู้อำนวยการโรงเรียน',
+                    position: dirSettings?.school_name
+                      ? `ผู้อำนวยการ${dirSettings.school_name.startsWith('โรงเรียน') ? dirSettings.school_name : `โรงเรียน${dirSettings.school_name}`}`
+                      : 'ผู้อำนวยการโรงเรียน',
+                    date: formData.doc_date,
+                    signatureUrl: dirSettings?.director_signature_url,
+                  }}
+                />
+              </div>
+            )}
+
+            <div className={showNewPdfPlacer && !isReserveMode && mainFile?.type === 'application/pdf' ? 'lg:col-span-6 space-y-6' : 'space-y-6'}>
+              {!showNewPdfPlacer && !isReserveMode && mainFile?.type === 'application/pdf' && (
+                <button
+                  type="button"
+                  onClick={() => setShowNewPdfPlacer(true)}
+                  className="w-full py-2.5 px-4 rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-700 text-xs font-bold flex items-center justify-center gap-2 hover:bg-indigo-100 transition-colors"
                 >
-                  <option value="">-- ไม่ระบุ / ให้ ผอ. สั่งการภายหลัง --</option>
-                  {teachers.map(t => (
-                    <option key={t.id} value={t.id}>
-                      {t.prefix || ''}{t.first_name} {t.last_name} ({t.position || t.department || 'ครู'})
-                    </option>
-                  ))}
-                </select>
-                {suggestedReason && (
-                  <p className="text-[10px] text-purple-800 font-medium bg-purple-100/70 p-2 rounded-lg border border-purple-200/80">
-                    ✨ <b>เหตุผล:</b> {suggestedReason}
-                  </p>
-                )}
-                <p className="text-[9px] text-purple-600 font-medium">* ระบบเลือกชื่อแนะนำให้อัตโนมัติ สามารถคลิกเปลี่ยนชื่อผู้รับผิดชอบได้ทันทีก่อนส่งเสนอ</p>
-              </div>
-
-              {/* เอกสารแนบเพิ่มเติม */}
-              <div className="space-y-2 pt-2 border-t border-purple-100">
-                <div className="flex justify-between items-center">
-                  <label className="text-[11px] font-bold text-slate-700 flex items-center gap-1">
-                    <Paperclip size={12} className="text-blue-500" /> เอกสารแนบ / สิ่งที่ส่งมาด้วย
-                  </label>
-                  <span className="text-[10px] font-bold text-slate-400">{attachments.length}/4 ไฟล์</span>
-                </div>
-                <div className="grid grid-cols-2 gap-2">
-                  {attachments.map((file, idx) => (
-                    <div key={idx} className="relative group p-2 bg-white border border-blue-200 rounded-xl flex items-center gap-2 overflow-hidden shadow-xs">
-                      <Paperclip size={14} className="text-blue-500 shrink-0" />
-                      <span className="text-[10px] font-bold text-blue-700 truncate">{file.name}</span>
-                      <button type="button" onClick={() => setAttachments(attachments.filter((_, i) => i !== idx))} className="absolute right-1 top-1 p-1 bg-white rounded-md shadow-sm text-red-500 opacity-0 group-hover:opacity-100 transition-opacity">
-                        <X size={10} />
-                      </button>
-                    </div>
-                  ))}
-                  {attachments.length < 4 && (
-                    <label className="border-2 border-dashed border-slate-200 bg-white/60 rounded-xl flex items-center justify-center py-2.5 cursor-pointer hover:border-blue-400 hover:bg-blue-50/50 transition-all group">
-                      <input type="file" className="hidden" multiple onChange={handleAddAttachment} />
-                      <span className="text-[10px] font-bold text-slate-400 group-hover:text-blue-500 flex items-center gap-1">
-                        <Paperclip size={12} /> เพิ่มไฟล์แนบ ({attachments.length + 1})
-                      </span>
-                    </label>
-                  )}
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* 2. ข้อมูลการลงรับในระบบ */}
-          <div className="grid grid-cols-3 gap-4">
-            <div className="space-y-1.5 col-span-1">
-              <label className="text-[10px] font-black text-slate-400 uppercase ml-1">เลขที่รับ</label>
-              <input type="text" className="w-full p-3 bg-slate-50 border rounded-xl font-bold" required value={formData.doc_number} onChange={e => setFormData({...formData, doc_number: e.target.value})} />
-            </div>
-            <div className="space-y-1.5 col-span-1">
-              <label className="text-[10px] font-black text-brand-primary uppercase ml-1">เกษียณเสนอที่หน้า</label>
-              <input type="number" min="1" className="w-full p-3 bg-white border-2 border-brand-primary/20 rounded-xl font-black text-brand-primary text-center" required value={formData.stamp_page} onChange={e => setFormData({...formData, stamp_page: parseInt(e.target.value) || 1})} />
-              <p className="text-[8px] text-slate-400 font-bold text-center mt-0.5">*เลขรับอยู่หน้า ๑ เสมอ</p>
-            </div>
-            <div className="space-y-1.5 col-span-1">
-              <label className="text-[10px] font-black text-slate-400 uppercase ml-1">วันที่ลงรับ</label>
-              <input type="date" className="w-full p-3 bg-slate-50 border rounded-xl font-bold" required value={formData.doc_date} onChange={e => setFormData({...formData, doc_date: e.target.value})} />
-            </div>
-          </div>
-
-          {/* 3. ข้อมูลในหนังสือ (จากต้นฉบับ) */}
-          <div className="bg-blue-50/40 p-4 rounded-2xl border border-blue-100 space-y-4">
-            <div className="flex justify-between items-center">
-              <h4 className="text-[10px] font-black text-blue-600 uppercase tracking-widest">ข้อมูลในหนังสือ (จากต้นฉบับ)</h4>
-              {mainFile && (
-                <button type="button" onClick={handleAISummary} disabled={isScanningAI} className="flex items-center gap-1.5 text-[10px] font-bold text-purple-700 bg-white px-2.5 py-1 rounded-lg border border-purple-200 hover:bg-purple-600 hover:text-white transition-all shadow-xs disabled:opacity-50">
-                  <Sparkles size={12} /> {isScanningAI ? 'กำลังสแกน...' : 'สแกนซ้ำด้วย AI'}
+                  <Crosshair size={14} /> เปิดโหมดลากวางตำแหน่งตราประทับบน PDF
                 </button>
               )}
-            </div>
-            <div className="grid grid-cols-2 gap-4">
-              <div className="space-y-1.5">
-                <label className="text-[10px] font-black text-slate-500 uppercase ml-1">เลขที่หนังสือ (ผู้ส่ง)</label>
-                <input type="text" className="w-full p-3 bg-white border rounded-xl font-medium" placeholder="เช่น ศธ 04225/..." value={formData.sender_doc_number} onChange={e => setFormData({...formData, sender_doc_number: e.target.value})} />
-              </div>
-              <div className="space-y-1.5">
-                <label className="text-[10px] font-black text-slate-500 uppercase ml-1">วันที่ในหนังสือ</label>
-                <input type="date" className="w-full p-3 bg-white border rounded-xl font-medium" value={formData.sender_doc_date} onChange={e => setFormData({...formData, sender_doc_date: e.target.value})} />
-              </div>
-            </div>
-            <div className="grid grid-cols-2 gap-4 mt-2">
-              <div className="space-y-1.5">
-                <label className="text-[10px] font-black text-slate-500 uppercase ml-1">ความเร่งด่วน</label>
-                <select 
-                  className={`w-full p-3 bg-white border rounded-xl font-bold transition-all ${
-                    formData.urgency === 'ด่วนที่สุด' 
-                      ? 'border-red-400 text-red-700 bg-red-50/30' 
-                      : formData.urgency === 'ด่วนมาก' 
-                        ? 'border-orange-400 text-orange-700 bg-orange-50/30' 
-                        : formData.urgency === 'ด่วน' 
-                          ? 'border-amber-400 text-amber-700 bg-amber-50/30' 
-                          : 'border-slate-200 text-slate-700'
-                  }`} 
-                  value={formData.urgency} 
-                  onChange={e => setFormData({...formData, urgency: e.target.value})}
-                >
-                  <option value="ปกติ">🟢 ปกติ</option>
-                  <option value="ด่วน">🟡 ด่วน</option>
-                  <option value="ด่วนมาก">🟠 ด่วนมาก</option>
-                  <option value="ด่วนที่สุด">🔴 ด่วนที่สุด</option>
-                </select>
-              </div>
-              <div className="space-y-1.5">
-                <label className="text-[10px] font-black text-amber-700 uppercase ml-1 flex items-center gap-1">
-                  ⏰ กำหนดส่งงาน / จัดงาน (Deadline)
+
+              <div className="bg-amber-50/80 p-4 rounded-2xl border border-amber-200">
+                <label className="flex items-center gap-2.5 cursor-pointer">
+                  <input 
+                    type="checkbox" 
+                    checked={isReserveMode} 
+                    onChange={e => setIsReserveMode(e.target.checked)} 
+                    className="w-4 h-4 text-amber-600 rounded focus:ring-amber-500"
+                  />
+                  <div>
+                    <span className="text-xs font-bold text-amber-900 block">🟡 จองเลขไว้ก่อน (ยังไม่มีไฟล์เอกสาร)</span>
+                    <span className="text-[10px] font-medium text-amber-700 block">เลือกหากต้องการขอเลขไว้ล่วงหน้าเพื่อนำไปพิมพ์เอกสาร สามารถแนบไฟล์ทีหลังได้</span>
+                  </div>
                 </label>
-                <input type="date" className="w-full p-3 bg-white border-2 border-amber-300 rounded-xl font-bold text-amber-900 focus:ring-2 focus:ring-amber-200" value={formData.action_deadline} onChange={e => setFormData({...formData, action_deadline: e.target.value})} />
               </div>
-            </div>
-            <div className="space-y-1.5">
-              <label className="text-[10px] font-black text-slate-500 uppercase ml-1">จากหน่วยงาน</label>
-              <input type="text" className="w-full p-3 bg-white border rounded-xl font-medium" required value={formData.from_agency} onChange={e => setFormData({...formData, from_agency: e.target.value})} />
-            </div>
-            <div className="space-y-1.5">
-              <label className="text-[10px] font-black text-slate-500 uppercase ml-1">เรื่อง</label>
-              <textarea className="w-full p-3 bg-white border rounded-xl font-medium" rows={2} required value={formData.subject} onChange={e => setFormData({...formData, subject: e.target.value})} />
-            </div>
-          </div>
 
-          {/* 4. สรุปสาระสำคัญ (เกษียณเสนอ) */}
-          <div className="p-4 bg-brand-primary/5 rounded-2xl border border-brand-primary/10 space-y-4">
-             <div className="flex justify-between items-center">
-                <h4 className="text-[10px] font-black text-brand-primary uppercase tracking-widest">สรุปสาระสำคัญ (เกษียณเสนอ)</h4>
-             </div>
-             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div className="space-y-1.5">
-                  <label className="text-[10px] font-black text-slate-500 uppercase ml-1">สรุปสาระสำคัญ (จะพิมพ์ลงตรายาง)</label>
-                  <textarea className="w-full p-3 bg-white border border-slate-200 rounded-xl text-sm font-medium focus:border-brand-primary" rows={2} placeholder="สรุปโดยเจ้าหน้าที่หรือ AI..." value={proposalData.summary} onChange={e => setProposalData({...proposalData, summary: e.target.value})} />
+              {/* 1. ส่วนอัปโหลดเอกสาร (ย้ายขึ้นบนสุดเพื่อให้ AI สแกน Auto-fill ทันที) */}
+              {!isReserveMode && (
+                <div className="p-4 bg-gradient-to-r from-purple-50 via-indigo-50/40 to-blue-50/30 rounded-2xl border-2 border-purple-200/80 space-y-4">
+                  <div className="flex justify-between items-center">
+                    <div className="flex items-center gap-2">
+                      <Sparkles size={16} className="text-purple-600 animate-pulse" />
+                      <h4 className="text-xs font-black text-purple-900 uppercase tracking-wide">1. อัปโหลดหนังสือนำ (AI Auto-Scan)</h4>
+                    </div>
+                    {isScanningAI ? (
+                      <span className="text-[10px] font-bold text-purple-700 bg-purple-100 px-2.5 py-1 rounded-full animate-pulse flex items-center gap-1.5">
+                        <Loader2 size={12} className="animate-spin" /> ชบากำลังอ่านเอกสาร...
+                      </span>
+                    ) : aiConfidence ? (
+                      <span className="text-[10px] font-bold text-emerald-700 bg-emerald-100 px-2.5 py-1 rounded-full flex items-center gap-1">
+                        ✨ AI สกัดสำเร็จ {aiConfidence.count}/{aiConfidence.total} ฟิลด์
+                      </span>
+                    ) : null}
+                  </div>
+
+                  <label className={`block w-full p-4 border-2 border-dashed rounded-2xl text-center cursor-pointer transition-all ${mainFile ? 'border-brand-primary bg-green-50/60 shadow-xs' : 'border-purple-300 bg-white hover:border-purple-500 hover:bg-purple-50/30'}`}>
+                    <input 
+                      type="file" 
+                      accept=".pdf" 
+                      className="hidden" 
+                      onChange={e => {
+                        const f = e.target.files?.[0] || null;
+                        setMainFile(f);
+                        if (f) {
+                          setShowNewPdfPlacer(true);
+                          performAIScan(f);
+                        }
+                      }} 
+                    />
+                    {mainFile ? (
+                      <div className="flex items-center justify-center gap-2 text-brand-primary font-bold text-sm">
+                        <FileText size={18} /> {mainFile.name}
+                        <span className="text-[10px] text-purple-600 bg-purple-100 px-2 py-0.5 rounded-full ml-2">พร้อมตรวจทาน</span>
+                      </div>
+                    ) : (
+                      <div className="space-y-1">
+                        <Upload size={24} className="mx-auto text-purple-400" />
+                        <span className="text-purple-700 text-xs font-bold block">ลากหรือคลิกเลือกไฟล์หนังสือนำ (PDF) เพื่อให้ AI สแกนเติมฟอร์มอัตโนมัติ</span>
+                        <span className="text-slate-400 text-[10px] block">ระบบจะสกัดเลขที่ วันที่ หน่วยงาน สรุป และกำหนดการให้อัตโนมัติ</span>
+                      </div>
+                    )}
+                  </label>
+
+                  {/* แสดงผลและเลือกครูผู้รับผิดชอบที่แนะนำ (ปรับเปลี่ยนได้ทันที) */}
+                  <div className="p-3 bg-purple-50/70 rounded-2xl border border-purple-200 space-y-2">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-bold text-purple-900 flex items-center gap-1.5">
+                        🧑‍🏫 <b>ผู้รับผิดชอบที่แนะนำ (AI):</b>
+                      </span>
+                      {suggestedTeacherName && (
+                        <span className="text-[10px] font-bold text-purple-700 bg-purple-100 px-2 py-0.5 rounded-md">
+                          {suggestedMatchType === 'history_ai' ? '🎯 ตรงประวัติงานในอดีต' : (suggestedMatchType === 'direct_sop' ? '🎯 ตรงตามภาระงาน SOP' : (suggestedMatchType === 'head_of_dept' ? '👑 หัวหน้าฝ่าย' : 'ตรงตามฝ่ายงาน'))}
+                        </span>
+                      )}
+                    </div>
+                    <select
+                      className="w-full p-2.5 bg-white border border-purple-200 rounded-xl font-bold text-slate-700 text-xs focus:ring-2 focus:ring-purple-200 focus:border-purple-400"
+                      value={suggestedTeacherId}
+                      onChange={e => {
+                        const selectedId = e.target.value;
+                        setSuggestedTeacherId(selectedId);
+                        const t = teachers.find(item => item.id === selectedId);
+                        setSuggestedTeacherName(t ? `${t.prefix || ''}${t.first_name} ${t.last_name}` : '');
+                      }}
+                    >
+                      <option value="">-- ไม่ระบุ / ให้ ผอ. สั่งการภายหลัง --</option>
+                      {teachers.map(t => (
+                        <option key={t.id} value={t.id}>
+                          {t.prefix || ''}{t.first_name} {t.last_name} ({t.position || t.department || 'ครู'})
+                        </option>
+                      ))}
+                    </select>
+                    {suggestedReason && (
+                      <p className="text-[10px] text-purple-800 font-medium bg-purple-100/70 p-2 rounded-lg border border-purple-200/80">
+                        ✨ <b>เหตุผล:</b> {suggestedReason}
+                      </p>
+                    )}
+                    <p className="text-[9px] text-purple-600 font-medium">* ระบบเลือกชื่อแนะนำให้อัตโนมัติ สามารถคลิกเปลี่ยนชื่อผู้รับผิดชอบได้ทันทีก่อนส่งเสนอ</p>
+                  </div>
+
+                  {/* เอกสารแนบเพิ่มเติม */}
+                  <div className="space-y-2 pt-2 border-t border-purple-100">
+                    <div className="flex justify-between items-center">
+                      <label className="text-[11px] font-bold text-slate-700 flex items-center gap-1">
+                        <Paperclip size={12} className="text-blue-500" /> เอกสารแนบ / สิ่งที่ส่งมาด้วย
+                      </label>
+                      <span className="text-[10px] font-bold text-slate-400">{attachments.length}/4 ไฟล์</span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      {attachments.map((file, idx) => (
+                        <div key={idx} className="relative group p-2 bg-white border border-blue-200 rounded-xl flex items-center gap-2 overflow-hidden shadow-xs">
+                          <Paperclip size={14} className="text-blue-500 shrink-0" />
+                          <span className="text-[10px] font-bold text-blue-700 truncate">{file.name}</span>
+                          <button type="button" onClick={() => setAttachments(attachments.filter((_, i) => i !== idx))} className="absolute right-1 top-1 p-1 bg-white rounded-md shadow-sm text-red-500 opacity-0 group-hover:opacity-100 transition-opacity">
+                            <X size={10} />
+                          </button>
+                        </div>
+                      ))}
+                      {attachments.length < 4 && (
+                        <label className="border-2 border-dashed border-slate-200 bg-white/60 rounded-xl flex items-center justify-center py-2.5 cursor-pointer hover:border-blue-400 hover:bg-blue-50/50 transition-all group">
+                          <input type="file" className="hidden" multiple onChange={handleAddAttachment} />
+                          <span className="text-[10px] font-bold text-slate-400 group-hover:text-blue-500 flex items-center gap-1">
+                            <Paperclip size={12} /> เพิ่มไฟล์แนบ ({attachments.length + 1})
+                          </span>
+                        </label>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* 2. ข้อมูลการลงรับในระบบ */}
+              <div className="grid grid-cols-3 gap-4">
+                <div className="space-y-1.5 col-span-1">
+                  <label className="text-[10px] font-black text-slate-400 uppercase ml-1">เลขที่รับ</label>
+                  <input type="text" className="w-full p-3 bg-slate-50 border rounded-xl font-bold" required value={formData.doc_number} onChange={e => setFormData({...formData, doc_number: e.target.value})} />
+                </div>
+                <div className="space-y-1.5 col-span-1">
+                  <label className="text-[10px] font-black text-brand-primary uppercase ml-1">เกษียณเสนอที่หน้า</label>
+                  <input
+                    type="number"
+                    min="1"
+                    className="w-full p-3 bg-white border-2 border-brand-primary/20 rounded-xl font-black text-brand-primary text-center"
+                    required
+                    value={formData.stamp_page}
+                    onChange={e => {
+                      const pg = parseInt(e.target.value) || 1;
+                      setFormData({ ...formData, stamp_page: pg });
+                      setStampPlacements(prev => ({
+                        ...prev,
+                        proposal: { ...(prev.proposal || getDefaultStampPlacements(pg, pg).proposal!), pageNumber: pg },
+                      }));
+                    }}
+                  />
+                  <p className="text-[8px] text-slate-400 font-bold text-center mt-0.5">*ลากวางได้ทุกหน้าในตัวอย่าง PDF</p>
+                </div>
+                <div className="space-y-1.5 col-span-1">
+                  <label className="text-[10px] font-black text-slate-400 uppercase ml-1">วันที่ลงรับ</label>
+                  <input type="date" className="w-full p-3 bg-slate-50 border rounded-xl font-bold" required value={formData.doc_date} onChange={e => setFormData({...formData, doc_date: e.target.value})} />
+                </div>
+              </div>
+
+              {/* 3. ข้อมูลในหนังสือ (จากต้นฉบับ) */}
+              <div className="bg-blue-50/40 p-4 rounded-2xl border border-blue-100 space-y-4">
+                <div className="flex justify-between items-center">
+                  <h4 className="text-[10px] font-black text-blue-600 uppercase tracking-widest">ข้อมูลในหนังสือ (จากต้นฉบับ)</h4>
+                  {mainFile && (
+                    <button type="button" onClick={handleAISummary} disabled={isScanningAI} className="flex items-center gap-1.5 text-[10px] font-bold text-purple-700 bg-white px-2.5 py-1 rounded-lg border border-purple-200 hover:bg-purple-600 hover:text-white transition-all shadow-xs disabled:opacity-50">
+                      <Sparkles size={12} /> {isScanningAI ? 'กำลังสแกน...' : 'สแกนซ้ำด้วย AI'}
+                    </button>
+                  )}
+                </div>
+                <div className="grid grid-cols-2 gap-4">
+                  <div className="space-y-1.5">
+                    <label className="text-[10px] font-black text-slate-500 uppercase ml-1">เลขที่หนังสือ (ผู้ส่ง)</label>
+                    <input type="text" className="w-full p-3 bg-white border rounded-xl font-medium" placeholder="เช่น ศธ 04225/..." value={formData.sender_doc_number} onChange={e => setFormData({...formData, sender_doc_number: e.target.value})} />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="text-[10px] font-black text-slate-500 uppercase ml-1">วันที่ในหนังสือ</label>
+                    <input type="date" className="w-full p-3 bg-white border rounded-xl font-medium" value={formData.sender_doc_date} onChange={e => setFormData({...formData, sender_doc_date: e.target.value})} />
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 gap-4 mt-2">
+                  <div className="space-y-1.5">
+                    <label className="text-[10px] font-black text-slate-500 uppercase ml-1">ความเร่งด่วน</label>
+                    <select 
+                      className={`w-full p-3 bg-white border rounded-xl font-bold transition-all ${
+                        formData.urgency === 'ด่วนที่สุด' 
+                          ? 'border-red-400 text-red-700 bg-red-50/30' 
+                          : formData.urgency === 'ด่วนมาก' 
+                            ? 'border-orange-400 text-orange-700 bg-orange-50/30' 
+                            : formData.urgency === 'ด่วน' 
+                              ? 'border-amber-400 text-amber-700 bg-amber-50/30' 
+                              : 'border-slate-200 text-slate-700'
+                      }`} 
+                      value={formData.urgency} 
+                      onChange={e => setFormData({...formData, urgency: e.target.value})}
+                    >
+                      <option value="ปกติ">🟢 ปกติ</option>
+                      <option value="ด่วน">🟡 ด่วน</option>
+                      <option value="ด่วนมาก">🟠 ด่วนมาก</option>
+                      <option value="ด่วนที่สุด">🔴 ด่วนที่สุด</option>
+                    </select>
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="text-[10px] font-black text-amber-700 uppercase ml-1 flex items-center gap-1">
+                      ⏰ กำหนดส่งงาน / จัดงาน (Deadline)
+                    </label>
+                    <input type="date" className="w-full p-3 bg-white border-2 border-amber-300 rounded-xl font-bold text-amber-900 focus:ring-2 focus:ring-amber-200" value={formData.action_deadline} onChange={e => setFormData({...formData, action_deadline: e.target.value})} />
+                  </div>
                 </div>
                 <div className="space-y-1.5">
-                  <label className="text-[10px] font-black text-slate-500 uppercase ml-1">ข้อความเสนอ</label>
-                  <input type="text" className="w-full p-3 bg-white border border-slate-200 rounded-xl text-sm font-bold" value={proposalData.proposal} onChange={e => setProposalData({...proposalData, proposal: e.target.value})} />
+                  <label className="text-[10px] font-black text-slate-500 uppercase ml-1">จากหน่วยงาน</label>
+                  <input type="text" className="w-full p-3 bg-white border rounded-xl font-medium" required value={formData.from_agency} onChange={e => setFormData({...formData, from_agency: e.target.value})} />
                 </div>
-             </div>
-          </div>
+                <div className="space-y-1.5">
+                  <label className="text-[10px] font-black text-slate-500 uppercase ml-1">เรื่อง</label>
+                  <textarea className="w-full p-3 bg-white border rounded-xl font-medium" rows={2} required value={formData.subject} onChange={e => setFormData({...formData, subject: e.target.value})} />
+                </div>
+              </div>
 
-          <div className="flex items-center gap-2.5 p-3.5 bg-slate-50 border border-slate-100 rounded-2xl">
-            <input 
-              type="checkbox" 
-              id="isHolding" 
-              checked={isHolding} 
-              onChange={e => setIsHolding(e.target.checked)}
-              className="w-5 h-5 text-brand-primary border-slate-300 rounded focus:ring-brand-primary/20 cursor-pointer"
-            />
-            <label htmlFor="isHolding" className="text-xs font-black text-slate-700 cursor-pointer select-none">
-              📥 พักหนังสือรอเสนอภายหลัง (ไม่ส่งแจ้งเตือน ผอ. ทันที)
-            </label>
-          </div>
+              {/* 4. สรุปสาระสำคัญ (เกษียณเสนอ) */}
+              <div className="p-4 bg-brand-primary/5 rounded-2xl border border-brand-primary/10 space-y-4">
+                 <div className="flex justify-between items-center">
+                    <h4 className="text-[10px] font-black text-brand-primary uppercase tracking-widest">สรุปสาระสำคัญ (เกษียณเสนอ)</h4>
+                 </div>
+                 <div className="grid grid-cols-1 gap-4">
+                    <div className="space-y-1.5">
+                      <label className="text-[10px] font-black text-slate-500 uppercase ml-1">สรุปสาระสำคัญ (จะพิมพ์ลงตรายาง)</label>
+                      <textarea className="w-full p-3 bg-white border border-slate-200 rounded-xl text-sm font-medium focus:border-brand-primary" rows={2} placeholder="สรุปโดยเจ้าหน้าที่หรือ AI..." value={proposalData.summary} onChange={e => setProposalData({...proposalData, summary: e.target.value})} />
+                    </div>
+                    <div className="space-y-2">
+                      <label className="text-[10px] font-black text-slate-500 uppercase ml-1">ข้อความเสนอ</label>
+                      <EndorsementQuickBank
+                        mode="proposal"
+                        currentValue={proposalData.proposal}
+                        onSelect={text => setProposalData(prev => ({ ...prev, proposal: text }))}
+                        userId={user?.id}
+                      />
+                      <input type="text" className="w-full p-3 bg-white border border-slate-200 rounded-xl text-sm font-bold" value={proposalData.proposal} onChange={e => setProposalData({...proposalData, proposal: e.target.value})} />
+                    </div>
+                 </div>
+              </div>
 
-          <button type="submit" disabled={isSaving || (!isReserveMode && !mainFile)} className="w-full bg-brand-primary text-white py-4.5 rounded-[24px] font-black text-lg flex items-center justify-center gap-3 shadow-xl shadow-green-100 hover:bg-green-700 transition-all disabled:opacity-50">
-            {isSaving ? <Loader2 className="animate-spin" /> : <Save />} {isReserveMode ? 'บันทึกจองเลขหนังสือ' : (isHolding ? 'บันทึกและพักรอเสนอ' : 'บันทึกและเสนอ ผอ. ทันที')}
-          </button>
+              <div className="flex items-center gap-2.5 p-3.5 bg-slate-50 border border-slate-100 rounded-2xl">
+                <input 
+                  type="checkbox" 
+                  id="isHolding" 
+                  checked={isHolding} 
+                  onChange={e => setIsHolding(e.target.checked)}
+                  className="w-5 h-5 text-brand-primary border-slate-300 rounded focus:ring-brand-primary/20 cursor-pointer"
+                />
+                <label htmlFor="isHolding" className="text-xs font-black text-slate-700 cursor-pointer select-none">
+                  📥 พักหนังสือรอเสนอภายหลัง (ไม่ส่งแจ้งเตือน ผอ. ทันที)
+                </label>
+              </div>
+
+              <button type="submit" disabled={isSaving || (!isReserveMode && !mainFile)} className="w-full bg-brand-primary text-white py-4.5 rounded-[24px] font-black text-lg flex items-center justify-center gap-3 shadow-xl shadow-green-100 hover:bg-green-700 transition-all disabled:opacity-50">
+                {isSaving ? <Loader2 className="animate-spin" /> : <Save />} {isReserveMode ? 'บันทึกจองเลขหนังสือ' : (isHolding ? 'บันทึกและพักรอเสนอ' : 'บันทึกและเสนอ ผอ. ทันที')}
+              </button>
+            </div>
+          </div>
         </form>
       </Modal>
 
-      <Modal isOpen={isAssignModalOpen} onClose={() => setIsAssignModalOpen(false)} title="เกษียณหนังสือและมอบหมายงาน">
-        <form onSubmit={handleAssign} className="space-y-6">
+      <Modal
+        isOpen={isAssignModalOpen}
+        onClose={() => setIsAssignModalOpen(false)}
+        title="เกษียณหนังสือและมอบหมายงาน"
+        size={selectedDoc?.file_url && showAssignPdfPlacer ? '4xl' : '2xl'}
+      >
+        <form onSubmit={handleAssign} className="space-y-5">
           {selectedDoc && <DocVerificationCard doc={selectedDoc} compact={false} />}
 
-          <div className="grid grid-cols-2 gap-4 bg-blue-50 p-4 rounded-2xl border border-blue-100">
-             <div>
-               <h4 className="text-sm font-black text-blue-800 mb-1">{selectedDoc?.subject}</h4>
-               <p className="text-[10px] font-bold text-blue-400 uppercase tracking-widest">เลขที่รับ: {selectedDoc?.doc_number}</p>
-             </div>
-             <div className="space-y-1">
-               <label className="text-[10px] font-black text-brand-primary uppercase ml-1">ประทับตรา ผอ. ที่หน้า</label>
-               <input type="number" min="1" className="w-full p-2 bg-white border-2 border-brand-primary/20 rounded-xl font-black text-brand-primary text-center" required value={assignForm.stamp_page} onChange={e => setAssignForm({...assignForm, stamp_page: parseInt(e.target.value) || 1})} />
-             </div>
-          </div>
-
-          {/* AI Smart Assignee Recommendation Banner */}
-          {assignForm.suggested_reason && (
-            <div className="p-3.5 bg-purple-50/80 rounded-2xl border border-purple-200/80 flex items-start gap-2.5 shadow-xs">
-              <Sparkles size={18} className="text-purple-600 shrink-0 mt-0.5" />
-              <div className="text-xs space-y-0.5">
-                <span className="font-bold text-purple-900 block">AI Smart Assignee แนะนำ:</span>
-                <span className="text-purple-700 font-medium leading-relaxed block">{assignForm.suggested_reason}</span>
+          <div className={selectedDoc?.file_url && showAssignPdfPlacer ? 'grid grid-cols-1 lg:grid-cols-12 gap-5 items-start' : 'space-y-5'}>
+            {selectedDoc?.file_url && showAssignPdfPlacer && (
+              <div className="lg:col-span-7 space-y-2">
+                <div className="flex items-center justify-between px-1">
+                  <span className="text-[11px] font-black text-emerald-700 flex items-center gap-1.5">
+                    <Crosshair size={14} /> ลากและปรับขนาดตำแหน่งคำสั่ง/ลายเซ็น ผอ. บน PDF
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowAssignPdfPlacer(false)}
+                    className="text-[10px] font-bold text-slate-400 hover:text-slate-700"
+                  >
+                    ซ่อนตัวอย่าง PDF
+                  </button>
+                </div>
+                <PdfStampPlacer
+                  fileUrl={selectedDoc.file_url}
+                  value={assignPlacements}
+                  onChange={next => {
+                    setAssignPlacements(next);
+                    if (next.director?.pageNumber && next.director.pageNumber !== assignForm.stamp_page) {
+                      setAssignForm(prev => ({ ...prev, stamp_page: next.director!.pageNumber || 1 }));
+                    }
+                  }}
+                  editableKeys={['director']}
+                  visibleKeys={['director']}
+                  directorPreview={{
+                    order: assignForm.instruction || 'คำสั่งการผู้อำนวยการ...',
+                    signer: dirSettings?.director_name || 'ผู้อำนวยการโรงเรียน',
+                    position: dirSettings?.school_name
+                      ? `ผู้อำนวยการ${dirSettings.school_name.startsWith('โรงเรียน') ? dirSettings.school_name : `โรงเรียน${dirSettings.school_name}`}`
+                      : 'ผู้อำนวยการโรงเรียน',
+                    date: new Date().toISOString().split('T')[0],
+                    signatureUrl: dirSettings?.director_signature_url,
+                  }}
+                />
               </div>
-            </div>
-          )}
+            )}
 
-          <div className="space-y-1.5">
-            <label className="text-[10px] font-black text-slate-400 uppercase ml-1">คำสั่งการผู้อำนวยการ (จะประทับตราลงใน PDF)</label>
-            <textarea className="w-full p-4 bg-white border border-brand-primary/20 rounded-2xl font-bold text-blue-800 outline-hidden focus:ring-2 focus:ring-brand-primary/10 focus:border-brand-primary transition-all" rows={3} placeholder="เช่น มอบครู... ดำเนินการ, เห็นชอบตามเสนอ..." required value={assignForm.instruction} onChange={e => setAssignForm({...assignForm, instruction: e.target.value})} />
-          </div>
-          <div className="space-y-1.5 border-t pt-4">
-            <div className="flex justify-between items-center mb-1">
-              <label className="text-[10px] font-black text-slate-400 uppercase ml-1">มอบหมายผู้ปฏิบัติในระบบ</label>
-              {assignForm.teacher_id && (
-                <span className="text-[10px] font-bold text-purple-700 bg-purple-100 px-2 py-0.5 rounded-md">
-                  {teachers.find(t => t.id === assignForm.teacher_id)?.id === selectedDoc?.suggested_assignee_id ? '🎯 ตรงตามที่ AI แนะนำ' : '✍️ ปรับเปลี่ยนผู้รับผิดชอบแล้ว'}
-                </span>
+            <div className={selectedDoc?.file_url && showAssignPdfPlacer ? 'lg:col-span-5 space-y-5' : 'space-y-5'}>
+              {selectedDoc?.file_url && !showAssignPdfPlacer && (
+                <button
+                  type="button"
+                  onClick={() => setShowAssignPdfPlacer(true)}
+                  className="w-full py-2.5 px-4 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs font-bold flex items-center justify-center gap-2 hover:bg-emerald-100 transition-colors"
+                >
+                  <Crosshair size={14} /> เปิดโหมดลากวางตำแหน่งตราประทับ ผอ. บน PDF
+                </button>
               )}
+
+              <div className="grid grid-cols-2 gap-4 bg-blue-50 p-4 rounded-2xl border border-blue-100">
+                 <div>
+                   <h4 className="text-sm font-black text-blue-800 mb-1">{selectedDoc?.subject}</h4>
+                   <p className="text-[10px] font-bold text-blue-400 uppercase tracking-widest">เลขที่รับ: {selectedDoc?.doc_number}</p>
+                 </div>
+                 <div className="space-y-1">
+                   <label className="text-[10px] font-black text-brand-primary uppercase ml-1">ประทับตรา ผอ. ที่หน้า</label>
+                   <input
+                     type="number"
+                     min="1"
+                     className="w-full p-2 bg-white border-2 border-brand-primary/20 rounded-xl font-black text-brand-primary text-center"
+                     required
+                     value={assignForm.stamp_page}
+                     onChange={e => {
+                       const pg = parseInt(e.target.value) || 1;
+                       setAssignForm({ ...assignForm, stamp_page: pg });
+                       setAssignPlacements(prev => ({
+                         ...prev,
+                         director: { ...(prev.director || getDefaultStampPlacements(pg, pg).director!), pageNumber: pg },
+                       }));
+                     }}
+                   />
+                 </div>
+              </div>
+
+              {/* AI Smart Assignee Recommendation Banner */}
+              {assignForm.suggested_reason && (
+                <div className="p-3.5 bg-purple-50/80 rounded-2xl border border-purple-200/80 flex items-start gap-2.5 shadow-xs">
+                  <Sparkles size={18} className="text-purple-600 shrink-0 mt-0.5" />
+                  <div className="text-xs space-y-0.5">
+                    <span className="font-bold text-purple-900 block">AI Smart Assignee แนะนำ:</span>
+                    <span className="text-purple-700 font-medium leading-relaxed block">{assignForm.suggested_reason}</span>
+                  </div>
+                </div>
+              )}
+
+              <div className="space-y-2">
+                <label className="text-[10px] font-black text-slate-400 uppercase ml-1">คำสั่งการผู้อำนวยการ (จะประทับตราลงใน PDF)</label>
+                <EndorsementQuickBank
+                  mode="director"
+                  currentValue={assignForm.instruction}
+                  onSelect={text => setAssignForm(prev => ({ ...prev, instruction: text }))}
+                  userId={user?.id}
+                  suggestedTeacherLabel={(() => {
+                    const targetT = teachers.find(t => t.id === (assignForm.teacher_id || selectedDoc?.suggested_assignee_id));
+                    return targetT ? `${targetT.prefix || ''}${targetT.first_name} ${targetT.last_name}`.trim() : undefined;
+                  })()}
+                />
+                <textarea className="w-full p-4 bg-white border border-brand-primary/20 rounded-2xl font-bold text-blue-800 outline-hidden focus:ring-2 focus:ring-brand-primary/10 focus:border-brand-primary transition-all" rows={3} placeholder="เช่น มอบครู... ดำเนินการ, เห็นชอบตามเสนอ..." required value={assignForm.instruction} onChange={e => setAssignForm({...assignForm, instruction: e.target.value})} />
+              </div>
+
+              <div className="space-y-1.5 border-t pt-4">
+                <div className="flex justify-between items-center mb-1">
+                  <label className="text-[10px] font-black text-slate-400 uppercase ml-1">มอบหมายผู้ปฏิบัติในระบบ</label>
+                  {assignForm.teacher_id && (
+                    <span className="text-[10px] font-bold text-purple-700 bg-purple-100 px-2 py-0.5 rounded-md">
+                      {teachers.find(t => t.id === assignForm.teacher_id)?.id === selectedDoc?.suggested_assignee_id ? '🎯 ตรงตามที่ AI แนะนำ' : '✍️ ปรับเปลี่ยนผู้รับผิดชอบแล้ว'}
+                    </span>
+                  )}
+                </div>
+                <select className="w-full p-4 bg-slate-50 border border-slate-100 rounded-2xl font-bold text-slate-700 outline-hidden focus:ring-2 focus:ring-brand-primary/10 focus:border-brand-primary" required value={assignForm.teacher_id} onChange={e => setAssignForm({...assignForm, teacher_id: e.target.value})}>
+                  <option value="">-- กรุณาเลือกรายชื่อผู้ปฏิบัติ --</option>
+                  {teachers.map(t => <option key={t.id} value={t.id}>{t.prefix}{t.first_name} {t.last_name} ({t.position || t.department || 'ครู'})</option>)}
+                </select>
+              </div>
+
+              <button type="submit" disabled={isSaving || !assignForm.teacher_id || !assignForm.instruction} className="w-full py-5 bg-slate-800 text-white rounded-[24px] font-black text-lg flex items-center justify-center gap-3 shadow-xl shadow-slate-200 hover:bg-slate-900 transition-all disabled:opacity-50">
+                {isSaving ? <Loader2 className="animate-spin" /> : <Send />} ยืนยันเกษียณและส่งเข้า Google Drive
+              </button>
+              <p className="text-[9px] text-center text-slate-400 font-bold uppercase tracking-widest">ระบบจะนำไฟล์จากที่พักไฟล์มาประทับตราและส่งเข้า Drive อัตโนมัติ</p>
             </div>
-            <select className="w-full p-4 bg-slate-50 border border-slate-100 rounded-2xl font-bold text-slate-700 outline-hidden focus:ring-2 focus:ring-brand-primary/10 focus:border-brand-primary" required value={assignForm.teacher_id} onChange={e => setAssignForm({...assignForm, teacher_id: e.target.value})}>
-              <option value="">-- กรุณาเลือกรายชื่อผู้ปฏิบัติ --</option>
-              {teachers.map(t => <option key={t.id} value={t.id}>{t.prefix}{t.first_name} {t.last_name} ({t.position || t.department || 'ครู'})</option>)}
-            </select>
           </div>
-          <button type="submit" disabled={isSaving || !assignForm.teacher_id || !assignForm.instruction} className="w-full py-5 bg-slate-800 text-white rounded-[24px] font-black text-lg flex items-center justify-center gap-3 shadow-xl shadow-slate-200 hover:bg-slate-900 transition-all disabled:opacity-50">
-            {isSaving ? <Loader2 className="animate-spin" /> : <Send />} ยืนยันเกษียณและส่งเข้า Google Drive
-          </button>
-          <p className="text-[9px] text-center text-slate-400 font-bold uppercase tracking-widest">ระบบจะนำไฟล์จากที่พักไฟล์มาประทับตราและส่งเข้า Drive อัตโนมัติ</p>
         </form>
       </Modal>
 

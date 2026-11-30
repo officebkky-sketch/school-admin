@@ -1,10 +1,13 @@
 declare const process: any;
 import { createClient } from '@supabase/supabase-js';
-import { PDFDocument, rgb } from 'pdf-lib';
-import fontkit from '@pdf-lib/fontkit';
 import fs from 'fs';
 import path from 'path';
 import { waitUntil } from '@vercel/functions';
+import {
+  applyDirectorStampWithFont,
+  resolveDirectorPlacementFromRemark,
+  type DirectorStampData,
+} from '../src/lib/pdfService.js';
 
 // ============================================================
 // Telegram Bot Webhook API
@@ -933,157 +936,36 @@ function buildReplyMarkupFromContext(contextData: string, cleanedText: string, p
   return inlineKeyboard.length > 0 ? { inline_keyboard: inlineKeyboard } : undefined;
 }
 
-function wrapThaiText(text: string, maxWidth: number, font: any, fontSize: number) {
-  if (!text) return [];
-  const segments = text.split(/(\s+)/);
-  const lines = [];
-  let currentLine = '';
-
-  for (const segment of segments) {
-    const testLine = currentLine + segment;
-    const lineWidth = font.widthOfTextAtSize(testLine, fontSize);
-    if (lineWidth > maxWidth && currentLine !== '') {
-      lines.push(currentLine);
-      currentLine = segment;
-    } else {
-      currentLine = testLine;
+async function loadServerThaiFontBytes(): Promise<ArrayBuffer> {
+  const candidates = [
+    path.join(process.cwd(), 'public', 'fonts', 'THSarabunNew.ttf'),
+    path.join(process.cwd(), 'dist', 'fonts', 'THSarabunNew.ttf'),
+    path.join(process.cwd(), 'THSarabunNew.ttf'),
+  ];
+  for (const fontPath of candidates) {
+    if (fs.existsSync(fontPath)) {
+      const buffer = fs.readFileSync(fontPath);
+      return buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength) as ArrayBuffer;
     }
   }
-  if (currentLine) lines.push(currentLine);
-  return lines;
+  const fontB64Path = path.join(process.cwd(), 'font.b64');
+  if (fs.existsSync(fontB64Path)) {
+    const b64Str = fs.readFileSync(fontB64Path, 'utf-8');
+    const buf = Buffer.from(b64Str.trim(), 'base64');
+    return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer;
+  }
+  const remoteFontUrl = process.env.VERCEL_URL
+    ? `https://${process.env.VERCEL_URL}/fonts/THSarabunNew.ttf`
+    : 'https://cdn.jsdelivr.net/gh/lazywasabi/thai-web-fonts@master/fonts/THSarabunNew/THSarabunNew.ttf';
+  const res = await fetch(remoteFontUrl);
+  if (!res.ok) throw new Error(`Failed to fetch remote font from ${remoteFontUrl}: status ${res.status}`);
+  return await res.arrayBuffer();
 }
 
-async function applyStampsOnServer(
-  pdfBuffer: ArrayBuffer,
-  directorData: {
-    order: string;
-    signer: string;
-    date: string;
-    position?: string;
-    signatureUrl?: string;
-    pageNumber?: number;
-  }
-) {
+async function applyStampsOnServer(pdfBuffer: ArrayBuffer, directorData: DirectorStampData) {
   try {
-    const pdfDoc = await PDFDocument.load(pdfBuffer);
-    pdfDoc.registerFontkit(fontkit);
-
-    let fontBytes: ArrayBuffer;
-    try {
-      const fontB64Path = path.join(process.cwd(), 'font.b64');
-      const localFontPath = path.join(process.cwd(), 'public', 'fonts', 'THSarabunNew.ttf');
-      const localDistFontPath = path.join(process.cwd(), 'dist', 'fonts', 'THSarabunNew.ttf');
-      const rootFontPath = path.join(process.cwd(), 'THSarabunNew.ttf');
-
-      if (fs.existsSync(localFontPath)) {
-        const buffer = fs.readFileSync(localFontPath);
-        fontBytes = buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength);
-      } else if (fs.existsSync(localDistFontPath)) {
-        const buffer = fs.readFileSync(localDistFontPath);
-        fontBytes = buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength);
-      } else if (fs.existsSync(fontB64Path)) {
-        const b64Str = fs.readFileSync(fontB64Path, 'utf-8');
-        const buf = Buffer.from(b64Str.trim(), 'base64');
-        fontBytes = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
-      } else if (fs.existsSync(rootFontPath)) {
-        const buffer = fs.readFileSync(rootFontPath);
-        fontBytes = buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength);
-      } else {
-        const remoteFontUrl = process.env.VERCEL_URL 
-          ? `https://${process.env.VERCEL_URL}/fonts/THSarabunNew.ttf` 
-          : 'https://cdn.jsdelivr.net/gh/lazywasabi/thai-web-fonts@master/fonts/THSarabunNew/THSarabunNew.ttf';
-        const res = await fetch(remoteFontUrl);
-        if (!res.ok) throw new Error(`Failed to fetch remote font from ${remoteFontUrl}: status ${res.status}`);
-        fontBytes = await res.arrayBuffer();
-      }
-    } catch (err) {
-      console.error('Error loading local/preferred font, falling back to remote network fetch:', err);
-      const fallbackFontUrl = process.env.VERCEL_URL 
-        ? `https://${process.env.VERCEL_URL}/fonts/THSarabunNew.ttf` 
-        : 'https://cdn.jsdelivr.net/gh/lazywasabi/thai-web-fonts@master/fonts/THSarabunNew/THSarabunNew.ttf';
-      const res = await fetch(fallbackFontUrl);
-      if (!res.ok) throw new Error(`Remote network backup fetch failed: status ${res.status}`);
-      fontBytes = await res.arrayBuffer();
-    }
-
-    const customFont = await pdfDoc.embedFont(fontBytes);
-    const pages = pdfDoc.getPages();
-    const pageCount = pages.length;
-
-    const requestedPage = directorData.pageNumber || 1;
-    const pageIndex = Math.min(Math.max(requestedPage - 1, 0), pageCount - 1);
-    const targetPage = pages[pageIndex];
-
-    const { width } = targetPage.getSize();
-    const stampColor = rgb(0.1, 0.2, 0.7);
-    const fontSize = 15;
-    const receiptBoxWidth = 140;
-    const rightMargin = 30;
-    const startX = width - receiptBoxWidth - rightMargin;
-    const effectiveWidth = receiptBoxWidth;
-    const dirY = 140;
-
-    targetPage.drawText(`คำสั่ง / การปฏิบัติ`, {
-      x: startX,
-      y: dirY + 115,
-      size: fontSize + 1,
-      font: customFont,
-      color: stampColor,
-    });
-
-    const orderLines = wrapThaiText(directorData.order, effectiveWidth, customFont, fontSize);
-    let dCurrentY = dirY + 98;
-    for (const line of orderLines) {
-      targetPage.drawText(line, { x: startX, y: dCurrentY, size: fontSize, font: customFont, color: stampColor });
-      dCurrentY -= 18;
-    }
-
-    const dirSignerY = dCurrentY - 35;
-
-    if (directorData.signatureUrl) {
-      try {
-        const sigRes = await fetch(directorData.signatureUrl);
-        if (sigRes.ok) {
-          const sigBytes = await sigRes.arrayBuffer();
-          const isPng = directorData.signatureUrl.toLowerCase().includes('.png') || directorData.signatureUrl.toLowerCase().includes('image/png');
-          const sigImage = isPng ? await pdfDoc.embedPng(sigBytes) : await pdfDoc.embedJpg(sigBytes);
-          const sigDims = sigImage.scale(0.50);
-          targetPage.drawImage(sigImage, {
-            x: startX + 60,
-            y: dirSignerY + 10,
-            width: sigDims.width,
-            height: sigDims.height,
-          });
-        }
-      } catch (imgErr) { console.error('Server PDF Signature image embed error:', imgErr); }
-    }
-
-    targetPage.drawText(`(ลงชื่อ) ........................................`, { x: startX - 10, y: dirSignerY, size: fontSize, font: customFont, color: stampColor });
-    targetPage.drawText(`(${directorData.signer})`, { x: startX + 15, y: dirSignerY - 17, size: fontSize, font: customFont, color: stampColor });
-
-    if (directorData.position) {
-      targetPage.drawText(`${directorData.position}`, { x: startX - 5, y: dirSignerY - 34, size: fontSize, font: customFont, color: stampColor });
-    }
-
-    const dateObj = new Date(directorData.date);
-    const thDay = dateObj.getDate();
-    const thMonthAbbr = ["ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.", "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค."][dateObj.getMonth()];
-    const thYear = dateObj.getFullYear() + 543;
-    const thDateStr = `${thDay}/${thMonthAbbr}/${thYear}`;
-
-    const thNumerals = ['๐', '๑', '๒', '๓', '๔', '๕', '๖', '๗', '๘', '๙'];
-    const thaiFormattedDate = thDateStr.replace(/[0-9]/g, (digit) => thNumerals[parseInt(digit)]);
-
-    targetPage.drawText(`วันที่: ${thaiFormattedDate}`, {
-      x: startX + 20,
-      y: dirSignerY - (directorData.position ? 51 : 34),
-      size: fontSize,
-      font: customFont,
-      color: stampColor,
-    });
-
-    const pdfBytes = await pdfDoc.save();
-    return pdfBytes;
+    const fontBytes = await loadServerThaiFontBytes();
+    return await applyDirectorStampWithFont(pdfBuffer, fontBytes, directorData);
   } catch (err: any) {
     console.error('applyStampsOnServer error:', err);
     throw err;
@@ -1261,13 +1143,7 @@ async function executeDocAssignment(
       return;
     }
 
-    let proposalStampPage = 1;
-    if (doc.remark) {
-      try {
-        const extra = typeof doc.remark === 'object' ? doc.remark : JSON.parse(doc.remark);
-        if (extra && extra.stamp_page) proposalStampPage = parseInt(extra.stamp_page) || 1;
-      } catch (e) {}
-    }
+    const directorPlacement = resolveDirectorPlacementFromRemark(doc.remark);
 
     const { data: settings } = await supabase
       .from('settings')
@@ -1286,13 +1162,14 @@ async function executeDocAssignment(
         const fileRes = await fetch(doc.file_url);
         if (fileRes.ok) {
           const pdfBuffer = await fileRes.arrayBuffer();
+          const bkkDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Bangkok' }).format(new Date());
           const stampedBytes = await applyStampsOnServer(pdfBuffer, {
+            ...directorPlacement,
             order: instruction,
             signer: settings?.director_name || profile.display_name || 'ผู้อำนวยการโรงเรียน',
             position: directorPosition,
-            date: new Date().toISOString().split('T')[0],
+            date: bkkDate,
             signatureUrl: settings?.director_signature_url || profile.signature_url,
-            pageNumber: proposalStampPage
           });
 
           const pathSegments = doc.file_url.split('/');
@@ -1305,8 +1182,8 @@ async function executeDocAssignment(
 
           const gasUrl = process.env.VITE_GAS_URL || 'https://script.google.com/macros/s/AKfycbzvITJ2HwYAB3tlDDbnjv52b97goxigd2KzNGSIu3jfnlNIpZyNB4hC2nCg_0lxek9E/exec';
           const base64 = Buffer.from(stampedBytes).toString('base64');
-          const sanitizedSubject = doc.subject.replace(/[\/\\?%*:|"<>]/g, '-').slice(0, 50);
-          const finalFileName = `${doc.doc_number}_เรื่อง_${sanitizedSubject}.pdf`;
+          const sanitizedSubject = (doc.subject || '').replace(/[\/\\?%*:|"<>]/g, '-').slice(0, 50);
+          const finalFileName = `${doc.doc_number || 'doc'}_เรื่อง_${sanitizedSubject || 'untitled'}.pdf`;
 
           try {
             const driveRes = await fetch(gasUrl, {
@@ -1327,12 +1204,18 @@ async function executeDocAssignment(
                 finalFileUrl = driveResult.url;
                 try {
                   await supabase.storage.from('temp_docs').remove([fileName]);
-                } catch (e) {}
+                } catch (cleanupErr) {
+                  console.warn('[TELEGRAM WEBHOOK] Failed to clean up temp Supabase file:', cleanupErr);
+                }
               }
             }
-          } catch (e) {}
+          } catch (driveErr) {
+            console.error('[TELEGRAM WEBHOOK] GAS Drive upload failed:', driveErr);
+          }
         }
-      } catch (e) {}
+      } catch (pdfErr) {
+        console.error('[TELEGRAM WEBHOOK] Server PDF Stamping failed:', pdfErr);
+      }
     }
 
     await supabase.from('incoming_docs').update({ status: 'assigned', file_url: finalFileUrl }).eq('id', docId);

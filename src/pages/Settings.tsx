@@ -1,6 +1,7 @@
 ﻿import { useEffect, useState } from 'react';
 import { supabase, getActiveSchoolProfile } from '../lib/supabase';
 import { uploadToSupabase, uploadFileToDrive, deleteFromSupabase } from '../lib/storage';
+import SignatureStudioModal from '../components/SignatureStudioModal';
 import { 
   Save, 
   Loader2, 
@@ -17,7 +18,8 @@ import {
   AlertTriangle,
   Copy,
   Check,
-  RefreshCw
+  RefreshCw,
+  PenTool
 } from 'lucide-react';
 
 export default function Settings() {
@@ -59,6 +61,7 @@ export default function Settings() {
   const [selectedSignature, setSelectedSignature] = useState<File | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [sigPreviewUrl, setSigPreviewUrl] = useState<string | null>(null);
+  const [isDirSigStudioOpen, setIsDirSigStudioOpen] = useState(false);
   const [showTelegramModal, setShowTelegramModal] = useState(false);
 
   const [isMigrating, setIsMigrating] = useState(false);
@@ -928,17 +931,24 @@ CREATE TABLE IF NOT EXISTS orders (
                 แนะนำ: ไฟล์ PNG พื้นหลังโปร่งใส (Transparent) <br/>
                 จะช่วยให้ลายเซ็นดูสมจริงเมื่อประทับทับเส้นประในเอกสาร PDF
               </p>
-              {sigPreviewUrl && (
-                <div className="flex justify-center">
+              <div className="flex flex-wrap justify-center gap-3 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setIsDirSigStudioOpen(true)}
+                  className="px-4 py-2 rounded-xl bg-emerald-50 text-emerald-700 hover:bg-emerald-600 hover:text-white text-xs font-black transition-all flex items-center gap-1.5 border border-emerald-200"
+                >
+                  <PenTool size={14} /> สตูดิโอลายเซ็น (วาด / ตัดพื้นขาว)
+                </button>
+                {sigPreviewUrl && (
                   <button 
                     type="button" 
                     onClick={() => { setSelectedSignature(null); setSigPreviewUrl(null); setSettings({...settings, director_signature_url: ''}); }}
-                    className="text-[10px] font-black text-red-400 uppercase hover:text-red-500 transition-colors"
+                    className="px-3 py-2 text-[10px] font-black text-red-400 uppercase hover:text-red-500 transition-colors"
                   >
                     ลบลายเซ็นเดิม
                   </button>
-                </div>
-              )}
+                )}
+              </div>
             </div>
           </div>
         </div>
@@ -1649,6 +1659,18 @@ CREATE TABLE IF NOT EXISTS orders (
           </div>
         </div>
       )}
+
+      <SignatureStudioModal
+        isOpen={isDirSigStudioOpen}
+        onClose={() => setIsDirSigStudioOpen(false)}
+        storageScopeKey="director_settings"
+        initialSignatureUrl={sigPreviewUrl}
+        title="สตูดิโอลายเซ็นดิจิทัลผู้อำนวยการ"
+        onConfirm={(file, preview) => {
+          setSelectedSignature(file);
+          setSigPreviewUrl(preview);
+        }}
+      />
     </div>
   );
 }

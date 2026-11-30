@@ -1,34 +1,127 @@
-import { PDFDocument, rgb } from 'pdf-lib';
+import { PDFDocument, PDFFont, PDFPage, degrees, rgb } from 'pdf-lib';
 import fontkit from '@pdf-lib/fontkit';
 
 const THAI_NUMERALS = ['๐', '๑', '๒', '๓', '๔', '๕', '๖', '๗', '๘', '๙'];
+
+export interface StampPlacement {
+  pageNumber?: number;
+  xPercent?: number;     // 0..100 from visible left edge
+  yPercent?: number;     // 0..100 from visible top edge
+  widthPercent?: number; // % of visible page width
+}
+
+export interface DocumentStampPlacements {
+  receipt?: StampPlacement;
+  proposal?: StampPlacement;
+  director?: StampPlacement;
+}
+
+export interface DirectorStampData extends StampPlacement {
+  order: string;
+  signer: string;
+  date: string;
+  position?: string;
+  signatureUrl?: string;
+}
+
+export function getDefaultStampPlacements(proposalPage = 1, directorPage?: number): DocumentStampPlacements {
+  return {
+    receipt: { pageNumber: 1, xPercent: 70, yPercent: 4, widthPercent: 25 },
+    proposal: { pageNumber: proposalPage, xPercent: 8, yPercent: 68, widthPercent: 38 },
+    director: { pageNumber: directorPage ?? proposalPage, xPercent: 60, yPercent: 68, widthPercent: 32 },
+  };
+}
+
+/**
+ * แยกตำแหน่งกรอบคำสั่ง ผอ. (director_pos / director_stamp_page / stamp_page) จากฟิลด์ remark
+ * เพื่อใช้ร่วมกันทั้งหน้าเว็บ, Telegram Webhook และ LINE Webhook
+ */
+export function resolveDirectorPlacementFromRemark(remark: unknown, fallbackPage = 1): StampPlacement {
+  let proposalPage = fallbackPage;
+  let directorStampPage: number | undefined;
+  let directorPos: StampPlacement | undefined;
+
+  if (remark) {
+    try {
+      const extra =
+        typeof remark === 'object'
+          ? (remark as Record<string, unknown>)
+          : (JSON.parse(String(remark)) as Record<string, unknown>);
+      if (extra && typeof extra === 'object') {
+        if (extra.stamp_page !== undefined && extra.stamp_page !== null) {
+          const parsedProp = parseInt(String(extra.stamp_page), 10);
+          if (parsedProp > 0) proposalPage = parsedProp;
+        }
+        if (extra.director_stamp_page !== undefined && extra.director_stamp_page !== null) {
+          const parsedDir = parseInt(String(extra.director_stamp_page), 10);
+          if (parsedDir > 0) directorStampPage = parsedDir;
+        }
+        if (extra.director_pos && typeof extra.director_pos === 'object') {
+          directorPos = extra.director_pos as StampPlacement;
+        }
+      }
+    } catch {
+      // Legacy non-JSON remark string
+    }
+  }
+
+  const baseDir = getDefaultStampPlacements(proposalPage, directorStampPage ?? proposalPage).director!;
+  if (!directorPos) return baseDir;
+
+  return {
+    ...baseDir,
+    ...directorPos,
+    pageNumber: directorPos.pageNumber || directorStampPage || proposalPage || fallbackPage,
+  };
+}
 
 export function toThaiNumerals(num: string | number): string {
   return num.toString().replace(/[0-9]/g, (digit) => THAI_NUMERALS[parseInt(digit)]);
 }
 
 export function formatThaiDate(dateStr: string): string {
-  const date = new Date(dateStr);
-  const d = date.getDate();
-  const monthAbbr = ["ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.", "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค."][date.getMonth()];
-  const y = date.getFullYear() + 543; // Convert to B.E.
+  const isoDateOnly = dateStr ? /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr.trim()) : null;
+  let d: number;
+  let m: number;
+  let y: number;
+  if (isoDateOnly) {
+    y = parseInt(isoDateOnly[1], 10) + 543;
+    m = parseInt(isoDateOnly[2], 10) - 1;
+    d = parseInt(isoDateOnly[3], 10);
+  } else {
+    const parsed = dateStr ? new Date(dateStr) : new Date();
+    const date = Number.isNaN(parsed.getTime()) ? new Date() : parsed;
+    d = date.getDate();
+    m = date.getMonth();
+    y = date.getFullYear() + 543;
+  }
+  const monthAbbr = ['ม.ค.', 'ก.พ.', 'มี.ค.', 'เม.ย.', 'พ.ค.', 'มิ.ย.', 'ก.ค.', 'ส.ค.', 'ก.ย.', 'ต.ค.', 'พ.ย.', 'ธ.ค.'][m] || 'ม.ค.';
   return `${d}/${monthAbbr}/${y}`;
 }
 
 /**
- * แยกคำภาษาไทยและตัดบรรทัดให้พอดีกับความกว้าง (ใช้วิธีจาก GitHub + Intl.Segmenter)
+ * แยกคำภาษาไทยและตัดบรรทัดให้พอดีกับความกว้าง (ใช้ Intl.Segmenter)
  */
-function wrapThaiText(text: string, maxWidth: number, font: any, fontSize: number) {
+function wrapThaiText(text: string, maxWidth: number, font: PDFFont, fontSize: number) {
   if (!text) return [];
-  
-  // ใช้ Intl.Segmenter เพื่อแยกคำภาษาไทยตามหลักพจนานุกรม
-  const segmenter = new (Intl as any).Segmenter('th', { granularity: 'word' });
-  const segments = segmenter.segment(text);
-  
-  const lines = [];
+  type SegmenterResult = Iterable<{ segment: string }>;
+  type SegmenterConstructor = new (locale: string, options: { granularity: string }) => {
+    segment: (input: string) => SegmenterResult;
+  };
+  const intlWithSeg = Intl as unknown as { Segmenter?: SegmenterConstructor };
+  const rawSegments: string[] = intlWithSeg.Segmenter
+    ? Array.from(new intlWithSeg.Segmenter('th', { granularity: 'word' }).segment(text), (s) => s.segment)
+    : Array.from(text);
+
+  const lines: string[] = [];
   let currentLine = '';
 
-  for (const { segment } of segments) {
+  for (const segment of rawSegments) {
+    if (segment === '\n') {
+      lines.push(currentLine);
+      currentLine = '';
+      continue;
+    }
     const testLine = currentLine + segment;
     const lineWidth = font.widthOfTextAtSize(testLine, fontSize);
 
@@ -39,229 +132,428 @@ function wrapThaiText(text: string, maxWidth: number, font: any, fontSize: numbe
       currentLine = testLine;
     }
   }
-  
+
   if (currentLine) lines.push(currentLine);
   return lines;
 }
 
+function getVisibleBox(page: PDFPage) {
+  const crop = typeof page.getCropBox === 'function' ? page.getCropBox() : page.getMediaBox();
+  const angle = ((page.getRotation?.().angle || 0) % 360 + 360) % 360;
+  const swapped = angle === 90 || angle === 270;
+  return {
+    rawX: crop.x || 0,
+    rawY: crop.y || 0,
+    rawW: crop.width,
+    rawH: crop.height,
+    visW: swapped ? crop.height : crop.width,
+    visH: swapped ? crop.width : crop.height,
+    angle,
+  };
+}
+
+/**
+ * แปลงพิกัดจากหน้าจอมุมซ้ายบน (0..100%) ให้เป็นระบบพิกัด PDF ตามทิศทางหน้าจริง
+ */
+function resolveVisibleRect(
+  page: PDFPage,
+  placement: StampPlacement | undefined,
+  fallbackPx: { x: number; yTop: number; w: number; h?: number }
+) {
+  const box = getVisibleBox(page);
+  const wPct = placement?.widthPercent;
+  const boxW = wPct !== undefined
+    ? Math.max(90, Math.min(box.visW * 0.85, (wPct / 100) * box.visW))
+    : fallbackPx.w;
+
+  const visLeft = placement?.xPercent !== undefined
+    ? Math.max(10, Math.min(box.visW - boxW - 10, (placement.xPercent / 100) * box.visW))
+    : fallbackPx.x;
+
+  const minTopPad = fallbackPx.h || 70;
+  const visTop = placement?.yPercent !== undefined
+    ? Math.max(10, Math.min(box.visH - minTopPad, (placement.yPercent / 100) * box.visH))
+    : fallbackPx.yTop;
+
+  // For angle 0 (standard), PDF origin is bottom-left.
+  // For rotated PDFs we map visible (visLeft, visTop) and apply rotate: degrees(angle) so glyphs stay upright.
+  const toPdfPoint = (vx: number, vyFromTop: number) => {
+    if (box.angle === 90) {
+      return { x: box.rawX + vyFromTop, y: box.rawY + vx };
+    }
+    if (box.angle === 180) {
+      return { x: box.rawX + (box.rawW - vx), y: box.rawY + vyFromTop };
+    }
+    if (box.angle === 270) {
+      return { x: box.rawX + (box.rawW - vyFromTop), y: box.rawY + (box.rawH - vx) };
+    }
+    return { x: box.rawX + vx, y: box.rawY + (box.visH - vyFromTop) };
+  };
+
+  const rotateOpt = box.angle ? { rotate: degrees(box.angle) } : {};
+
+  return { box, visLeft, visTop, boxW, toPdfPoint, rotateOpt };
+}
+
+async function fetchFontBytes(): Promise<ArrayBuffer> {
+  const candidates = ['fonts/THSarabunNew.ttf', '/fonts/THSarabunNew.ttf'];
+  for (const url of candidates) {
+    try {
+      const res = await fetch(url);
+      if (res.ok) return await res.arrayBuffer();
+    } catch {
+      // try next fallback
+    }
+  }
+  throw new Error('ไม่สามารถโหลดฟอนต์ THSarabunNew.ttf ได้');
+}
+
+function isPngSignatureBytes(bytes: ArrayBuffer): boolean {
+  const view = new Uint8Array(bytes, 0, Math.min(4, bytes.byteLength));
+  return view.length >= 4 && view[0] === 0x89 && view[1] === 0x50 && view[2] === 0x4e && view[3] === 0x47;
+}
+
+async function embedSignatureImage(pdfDoc: PDFDocument, signatureUrl?: string) {
+  if (!signatureUrl) return null;
+  try {
+    const sigRes = await fetch(signatureUrl);
+    if (!sigRes.ok) return null;
+    const sigBytes = await sigRes.arrayBuffer();
+    const contentType = (sigRes.headers.get('content-type') || '').toLowerCase();
+    const isPng =
+      isPngSignatureBytes(sigBytes) ||
+      contentType.includes('image/png') ||
+      signatureUrl.toLowerCase().includes('.png') ||
+      signatureUrl.toLowerCase().includes('image/png') ||
+      signatureUrl.startsWith('data:image/png');
+    return isPng ? await pdfDoc.embedPng(sigBytes) : await pdfDoc.embedJpg(sigBytes);
+  } catch (err) {
+    console.warn('Signature image embed error:', err);
+    return null;
+  }
+}
+
+async function drawDirectorStampOnDoc(
+  pdfDoc: PDFDocument,
+  customFont: PDFFont,
+  directorData: DirectorStampData
+) {
+  const pages = pdfDoc.getPages();
+  const pageCount = pages.length;
+  const requestedPage = directorData.pageNumber;
+  const targetPage =
+    !requestedPage || requestedPage < 1 ? pages[0] : pages[Math.min(requestedPage - 1, pageCount - 1)];
+
+  const stampColor = rgb(0.1, 0.2, 0.7);
+  const vis = getVisibleBox(targetPage);
+  const defaultW = 160;
+  const { visLeft, visTop, boxW, toPdfPoint, rotateOpt } = resolveVisibleRect(targetPage, directorData, {
+    x: vis.visW - defaultW - 30,
+    yTop: Math.max(40, vis.visH - 255),
+    w: defaultW,
+    h: 170,
+  });
+
+  const fSize = Math.max(12, Math.min(16, Math.round((boxW / 170) * 14.5)));
+  const lineStep = fSize + 3;
+  let cursorFromTop = visTop + fSize + 2;
+
+  const hdrPt = toPdfPoint(visLeft, cursorFromTop);
+  targetPage.drawText('คำสั่ง / การปฏิบัติ', {
+    x: hdrPt.x,
+    y: hdrPt.y,
+    size: fSize + 1,
+    font: customFont,
+    color: stampColor,
+    ...rotateOpt,
+  });
+  cursorFromTop += lineStep + 2;
+
+  const orderLines = wrapThaiText(directorData.order, Math.max(80, boxW - 6), customFont, fSize);
+  for (const line of orderLines) {
+    const pt = toPdfPoint(visLeft, cursorFromTop);
+    targetPage.drawText(line, { x: pt.x, y: pt.y, size: fSize, font: customFont, color: stampColor, ...rotateOpt });
+    cursorFromTop += lineStep;
+  }
+
+  cursorFromTop += 32;
+  const sigImg = await embedSignatureImage(pdfDoc, directorData.signatureUrl);
+  if (sigImg) {
+    const sigDims = sigImg.scaleToFit(Math.min(115, boxW * 0.62), 36);
+    const imgPt = toPdfPoint(visLeft + Math.max(14, boxW * 0.22), cursorFromTop - 2);
+    targetPage.drawImage(sigImg, {
+      x: imgPt.x,
+      y: imgPt.y,
+      width: sigDims.width,
+      height: sigDims.height,
+      ...rotateOpt,
+    });
+  }
+
+  const dotsPt = toPdfPoint(visLeft, cursorFromTop);
+  targetPage.drawText('(ลงชื่อ) ........................................', {
+    x: dotsPt.x,
+    y: dotsPt.y,
+    size: fSize,
+    font: customFont,
+    color: stampColor,
+    ...rotateOpt,
+  });
+
+  cursorFromTop += lineStep;
+  const namePt = toPdfPoint(visLeft + Math.max(8, boxW * 0.08), cursorFromTop);
+  targetPage.drawText(`(${directorData.signer})`, {
+    x: namePt.x,
+    y: namePt.y,
+    size: fSize,
+    font: customFont,
+    color: stampColor,
+    ...rotateOpt,
+  });
+
+  if (directorData.position) {
+    cursorFromTop += lineStep;
+    const posPt = toPdfPoint(visLeft, cursorFromTop);
+    targetPage.drawText(directorData.position, {
+      x: posPt.x,
+      y: posPt.y,
+      size: fSize,
+      font: customFont,
+      color: stampColor,
+      ...rotateOpt,
+    });
+  }
+
+  cursorFromTop += lineStep;
+  const datePt = toPdfPoint(visLeft + Math.max(8, boxW * 0.08), cursorFromTop);
+  targetPage.drawText(`วันที่: ${toThaiNumerals(formatThaiDate(directorData.date))}`, {
+    x: datePt.x,
+    y: datePt.y,
+    size: fSize,
+    font: customFont,
+    color: stampColor,
+    ...rotateOpt,
+  });
+}
+
+/**
+ * ประทับตราคำสั่ง ผอ. ด้วยฟอนต์ที่โหลดไว้ล่วงหน้า (สำหรับ Webhook ฝั่ง Server เช่น Telegram / LINE)
+ * ใช้พิกัด xPercent / yPercent / widthPercent และรองรับหน้า PDF ที่หมุน 0/90/180/270 องศาเหมือนหน้าเว็บทุกประการ
+ */
+export async function applyDirectorStampWithFont(
+  pdfBuffer: ArrayBuffer,
+  fontBytes: ArrayBuffer,
+  directorData: DirectorStampData
+): Promise<Uint8Array> {
+  const pdfDoc = await PDFDocument.load(pdfBuffer);
+  pdfDoc.registerFontkit(fontkit);
+  const customFont = await pdfDoc.embedFont(fontBytes);
+  await drawDirectorStampOnDoc(pdfDoc, customFont, directorData);
+  return await pdfDoc.save();
+}
+
 export async function applyDigitalStamps(
   pdfBuffer: ArrayBuffer,
-  receiptData?: {
+  receiptData?: StampPlacement & {
     docNumber: string;
     date: string;
     time: string;
-    pageNumber?: number; // ระบุหน้าที่จะประทับเลขรับ/เสนอ
+    urgency?: string;
   },
-  proposalData?: {
+  proposalData?: StampPlacement & {
     summary: string;
     proposal: string;
     signer: string;
     date: string;
     signatureUrl?: string;
   },
-  directorData?: {
-    order: string;
-    signer: string;
-    date: string;
-    position?: string;
-    signatureUrl?: string;
-    pageNumber?: number; // ระบุหน้าที่จะประทับคำสั่ง ผอ.
-  }
+  directorData?: DirectorStampData
 ) {
   try {
     const pdfDoc = await PDFDocument.load(pdfBuffer);
     pdfDoc.registerFontkit(fontkit);
 
-    // ปรับ Path ฟอนต์ให้รองรับทั้ง Dev และ Production (Electron)
-    let fontUrl = 'fonts/THSarabunNew.ttf'; 
-    
-    const fontBytes = await fetch(fontUrl)
-      .then(res => res.ok ? res : fetch('/fonts/THSarabunNew.ttf')) // Fallback สำหรับบางกรณี
-      .then(res => {
-        if (!res.ok) throw new Error(`ไม่สามารถโหลดฟอนต์ได้จาก ${fontUrl}`);
-        return res.arrayBuffer();
-      });
+    const fontBytes = await fetchFontBytes();
     const customFont = await pdfDoc.embedFont(fontBytes);
 
     const pages = pdfDoc.getPages();
     const pageCount = pages.length;
 
-    // Helper function to get target page safely
     const getTargetPage = (requestedPage?: number) => {
       if (!requestedPage || requestedPage < 1) return pages[0];
       const index = Math.min(requestedPage - 1, pageCount - 1);
       return pages[index];
     };
 
-    // Color: Official Blue
     const stampColor = rgb(0.1, 0.2, 0.7);
-    const fontSize = 15;
-    const lineSpacing = 17;
+    const urgencyColors: Record<string, ReturnType<typeof rgb>> = {
+      'ด่วนที่สุด': rgb(0.82, 0.12, 0.16),
+      'ด่วนมาก': rgb(0.88, 0.36, 0.06),
+      'ด่วน': rgb(0.75, 0.52, 0.04),
+    };
 
-    // --- 1. Receipt Stamp (Top Right) ---
+    // --- 1. Receipt Stamp (with optional custom drag/resize placement & urgency) ---
     if (receiptData) {
-      const targetPage = pages[0]; // เลขรับต้องอยู่หน้า 1 เสมอ
-      const { width, height } = targetPage.getSize();
-      const receiptBoxWidth = 140;
-      const receiptBoxHeight = 60;
-      const receiptX = width - receiptBoxWidth - 30;
-      const receiptY = height - receiptBoxHeight - 30;
+      const targetPage = getTargetPage(receiptData.pageNumber || 1);
+      const vis = getVisibleBox(targetPage);
+      const defaultW = 148;
+      const receiptBoxHeight = 62;
+      const { visLeft, visTop, boxW, toPdfPoint, rotateOpt } = resolveVisibleRect(targetPage, receiptData, {
+        x: vis.visW - defaultW - 30,
+        yTop: 30,
+        w: defaultW,
+        h: receiptBoxHeight + 24,
+      });
 
+      const scaleRatio = Math.max(0.78, Math.min(1.25, boxW / defaultW));
+      const fSize = Math.round(14 * scaleRatio * 10) / 10;
+      const lSpace = Math.round(16 * scaleRatio);
+      const bHeight = Math.round(receiptBoxHeight * scaleRatio);
+
+      // Urgency stamp above receipt box when non-normal
+      let boxOffsetY = 0;
+      if (receiptData.urgency && receiptData.urgency !== 'ปกติ') {
+        const uColor = urgencyColors[receiptData.urgency] || stampColor;
+        const badgePt = toPdfPoint(visLeft, visTop + 14);
+        targetPage.drawText(`[ ${receiptData.urgency} ]`, {
+          x: badgePt.x,
+          y: badgePt.y,
+          size: fSize + 1,
+          font: customFont,
+          color: uColor,
+          ...rotateOpt,
+        });
+        boxOffsetY = 18;
+      }
+
+      const rectPt = toPdfPoint(visLeft, visTop + boxOffsetY + bHeight);
       targetPage.drawRectangle({
-        x: receiptX,
-        y: receiptY,
-        width: receiptBoxWidth,
-        height: receiptBoxHeight,
+        x: rectPt.x,
+        y: rectPt.y,
+        width: boxW,
+        height: bHeight,
         borderColor: stampColor,
         borderWidth: 1,
+        ...rotateOpt,
       });
 
-      targetPage.drawText(`เลขรับ: ${toThaiNumerals(receiptData.docNumber)}`, {
-        x: receiptX + 10,
-        y: receiptY + receiptBoxHeight - 18,
-        size: fontSize,
-        font: customFont,
-        color: stampColor,
-      });
-      targetPage.drawText(`วันที่: ${toThaiNumerals(formatThaiDate(receiptData.date))}`, {
-        x: receiptX + 10,
-        y: receiptY + receiptBoxHeight - 18 - lineSpacing,
-        size: fontSize,
-        font: customFont,
-        color: stampColor,
-      });
-      targetPage.drawText(`เวลา: ${toThaiNumerals(receiptData.time)}`, {
-        x: receiptX + 10,
-        y: receiptY + receiptBoxHeight - 18 - lineSpacing * 2,
-        size: fontSize,
-        font: customFont,
-        color: stampColor,
+      const lines = [
+        `เลขรับ: ${toThaiNumerals(receiptData.docNumber)}`,
+        `วันที่: ${toThaiNumerals(formatThaiDate(receiptData.date))}`,
+        `เวลา: ${toThaiNumerals(receiptData.time)}`,
+      ];
+      lines.forEach((line, idx) => {
+        const pt = toPdfPoint(visLeft + 9, visTop + boxOffsetY + 17 + idx * lSpace);
+        targetPage.drawText(line, {
+          x: pt.x,
+          y: pt.y,
+          size: fSize,
+          font: customFont,
+          color: stampColor,
+          ...rotateOpt,
+        });
       });
     }
 
-    // --- 2. Retirement Stamp (Bottom Left) ---
+    // --- 2. Proposal / Retirement Stamp ---
     if (proposalData) {
-      const targetPage = getTargetPage(receiptData?.pageNumber); // เกษียณเสนอเลือกหน้าได้
-      const { width } = targetPage.getSize();
-      const propX = 50;
-      const propY = 140; 
-      const maxRetirementWidth = width / 2.3;
-
-      targetPage.drawText(`เรียน ผู้อำนวยการโรงเรียน`, {
-        x: propX,
-        y: propY + 115,
-        size: fontSize + 1,
-        font: customFont,
-        color: stampColor,
+      const propPageNum = proposalData.pageNumber ?? receiptData?.pageNumber ?? 1;
+      const targetPage = getTargetPage(propPageNum);
+      const vis = getVisibleBox(targetPage);
+      const defaultW = vis.visW / 2.3;
+      const { visLeft, visTop, boxW, toPdfPoint, rotateOpt } = resolveVisibleRect(targetPage, proposalData, {
+        x: 50,
+        yTop: Math.max(40, vis.visH - 255),
+        w: defaultW,
+        h: 165,
       });
 
-      const summaryLines = wrapThaiText(proposalData.summary, maxRetirementWidth, customFont, fontSize);
-      let currentY = propY + 98;
+      const fSize = Math.max(12, Math.min(16, Math.round((boxW / 220) * 14.5)));
+      const lineStep = fSize + 3;
+      let cursorFromTop = visTop + fSize + 2;
+
+      const hdrPt = toPdfPoint(visLeft, cursorFromTop);
+      targetPage.drawText('เรียน ผู้อำนวยการโรงเรียน', {
+        x: hdrPt.x,
+        y: hdrPt.y,
+        size: fSize + 1,
+        font: customFont,
+        color: stampColor,
+        ...rotateOpt,
+      });
+      cursorFromTop += lineStep + 2;
+
+      const summaryLines = wrapThaiText(proposalData.summary, Math.max(80, boxW - 14), customFont, fSize);
       for (const line of summaryLines) {
-        targetPage.drawText(line, { x: propX + 10, y: currentY, size: fontSize, font: customFont, color: stampColor });
-        currentY -= 18; 
+        const pt = toPdfPoint(visLeft + 8, cursorFromTop);
+        targetPage.drawText(line, { x: pt.x, y: pt.y, size: fSize, font: customFont, color: stampColor, ...rotateOpt });
+        cursorFromTop += lineStep;
       }
 
-      const proposalY = currentY - 5;
-      targetPage.drawText(proposalData.proposal, {
-        x: propX + 10,
-        y: proposalY,
-        size: fontSize,
+      cursorFromTop += 4;
+      const propLines = wrapThaiText(proposalData.proposal, Math.max(80, boxW - 14), customFont, fSize);
+      for (const line of propLines) {
+        const pt = toPdfPoint(visLeft + 8, cursorFromTop);
+        targetPage.drawText(line, { x: pt.x, y: pt.y, size: fSize, font: customFont, color: stampColor, ...rotateOpt });
+        cursorFromTop += lineStep;
+      }
+
+      cursorFromTop += 32;
+      const sigImg = await embedSignatureImage(pdfDoc, proposalData.signatureUrl);
+      if (sigImg) {
+        const sigDims = sigImg.scaleToFit(Math.min(110, boxW * 0.55), 34);
+        const imgPt = toPdfPoint(visLeft + Math.max(18, boxW * 0.24), cursorFromTop - 2);
+        targetPage.drawImage(sigImg, {
+          x: imgPt.x,
+          y: imgPt.y,
+          width: sigDims.width,
+          height: sigDims.height,
+          ...rotateOpt,
+        });
+      }
+
+      const dotsPt = toPdfPoint(visLeft + Math.max(8, boxW * 0.08), cursorFromTop);
+      targetPage.drawText('(ลงชื่อ) ........................................', {
+        x: dotsPt.x,
+        y: dotsPt.y,
+        size: fSize,
         font: customFont,
         color: stampColor,
+        ...rotateOpt,
       });
 
-      const signerY = proposalY - 35; 
+      cursorFromTop += lineStep;
+      const namePt = toPdfPoint(visLeft + Math.max(16, boxW * 0.16), cursorFromTop);
+      targetPage.drawText(`(${proposalData.signer})`, {
+        x: namePt.x,
+        y: namePt.y,
+        size: fSize,
+        font: customFont,
+        color: stampColor,
+        ...rotateOpt,
+      });
 
-      targetPage.drawText(`(ลงชื่อ) ........................................`, { x: propX + 30, y: signerY, size: fontSize, font: customFont, color: stampColor });
-
-      if (proposalData.signatureUrl) {
-        try {
-          const sigRes = await fetch(proposalData.signatureUrl);
-          if (sigRes.ok) {
-            const sigBytes = await sigRes.arrayBuffer();
-            const isPng = proposalData.signatureUrl.toLowerCase().includes('.png');
-            const sigImage = isPng ? await pdfDoc.embedPng(sigBytes) : await pdfDoc.embedJpg(sigBytes);
-            const sigDims = sigImage.scale(0.45); 
-            targetPage.drawImage(sigImage, {
-              x: propX + 85, 
-              y: signerY + 12, 
-              width: sigDims.width,
-              height: sigDims.height,
-            });
-          }
-        } catch (e) { console.error('Proposer sig error:', e); }
-      }
-
-      targetPage.drawText(`(${proposalData.signer})`, { x: propX + 55, y: signerY - 17, size: fontSize, font: customFont, color: stampColor });
-      targetPage.drawText(`วันที่: ${toThaiNumerals(formatThaiDate(proposalData.date))}`, { x: propX + 60, y: signerY - 34, size: fontSize, font: customFont, color: stampColor });
+      cursorFromTop += lineStep;
+      const datePt = toPdfPoint(visLeft + Math.max(18, boxW * 0.18), cursorFromTop);
+      targetPage.drawText(`วันที่: ${toThaiNumerals(formatThaiDate(proposalData.date))}`, {
+        x: datePt.x,
+        y: datePt.y,
+        size: fSize,
+        font: customFont,
+        color: stampColor,
+        ...rotateOpt,
+      });
     }
 
-    // --- 3. Director's Order Stamp (Bottom Right) ---
+    // --- 3. Director's Order Stamp ---
     if (directorData) {
-      const targetPage = getTargetPage(directorData.pageNumber);
-      const { width } = targetPage.getSize();
-      const receiptBoxWidth = 140;
-      const rightMargin = 30;
-      const startX = width - receiptBoxWidth - rightMargin;
-      const effectiveWidth = receiptBoxWidth; 
-      const dirY = 140; 
-
-      targetPage.drawText(`คำสั่ง / การปฏิบัติ`, {
-        x: startX, 
-        y: dirY + 115,
-        size: fontSize + 1,
-        font: customFont,
-        color: stampColor,
-      });
-
-      const orderLines = wrapThaiText(directorData.order, effectiveWidth, customFont, fontSize);
-      let dCurrentY = dirY + 98;
-      for (const line of orderLines) {
-        targetPage.drawText(line, { x: startX, y: dCurrentY, size: fontSize, font: customFont, color: stampColor });
-        dCurrentY -= 18; 
-      }
-
-      const dirSignerY = dCurrentY - 35;
-
-      if (directorData.signatureUrl) {
-        try {
-          const sigRes = await fetch(directorData.signatureUrl);
-          if (sigRes.ok) {
-            const sigBytes = await sigRes.arrayBuffer();
-            const isPng = directorData.signatureUrl.toLowerCase().includes('.png') || directorData.signatureUrl.toLowerCase().includes('image/png');
-            const sigImage = isPng ? await pdfDoc.embedPng(sigBytes) : await pdfDoc.embedJpg(sigBytes);
-            const sigDims = sigImage.scale(0.50); 
-            targetPage.drawImage(sigImage, {
-              x: startX + 60, 
-              y: dirSignerY + 10, 
-              width: sigDims.width,
-              height: sigDims.height,
-            });
-          }
-        } catch (imgErr) { console.error('Signature image embed error:', imgErr); }
-      }
-
-      targetPage.drawText(`(ลงชื่อ) ........................................`, { x: startX - 10, y: dirSignerY, size: fontSize, font: customFont, color: stampColor });
-      targetPage.drawText(`(${directorData.signer})`, { x: startX + 15, y: dirSignerY - 17, size: fontSize, font: customFont, color: stampColor });
-
-      if (directorData.position) {
-        targetPage.drawText(`${directorData.position}`, { x: startX - 5, y: dirSignerY - 34, size: fontSize, font: customFont, color: stampColor });
-      }
-
-      targetPage.drawText(`วันที่: ${toThaiNumerals(formatThaiDate(directorData.date))}`, {
-        x: startX + 20,
-        y: dirSignerY - (directorData.position ? 51 : 34),
-        size: fontSize,
-        font: customFont,
-        color: stampColor,
-      });
+      await drawDirectorStampOnDoc(pdfDoc, customFont, directorData);
     }
 
-    const pdfBytes = await pdfDoc.save();
-    return pdfBytes;
-  } catch (err: any) {
+    return await pdfDoc.save();
+  } catch (err: unknown) {
     console.error('Digital Stamp error:', err);
-    throw new Error('การประทับตราล้มเหลว: ' + err.message);
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error('การประทับตราล้มเหลว: ' + msg, { cause: err });
   }
 }

@@ -596,6 +596,7 @@ export default function Orders() {
       if (error) throw error;
       alert('ลบข้อมูลและไฟล์เรียบร้อยแล้ว');
       fetchDocs();
+      window.dispatchEvent(new Event('refresh-saraban-badges'));
     } catch (err: any) {
       alert('ลบไม่สำเร็จ: ' + err.message);
     }
@@ -653,6 +654,7 @@ export default function Orders() {
       setSelectedDocForAttach(null);
       setAttachFile(null);
       fetchDocs();
+      window.dispatchEvent(new Event('refresh-saraban-badges'));
     } catch (err: any) {
       console.error(err);
       alert('แนบไฟล์ไม่สำเร็จ: ' + err.message);
@@ -771,6 +773,7 @@ export default function Orders() {
       setIsModalOpen(false);
       resetForm();
       fetchDocs();
+      window.dispatchEvent(new Event('refresh-saraban-badges'));
       alert('บันทึกร่างคำสั่งเสนออนุมัติเรียบร้อยแล้ว');
     } catch (err: any) {
       console.error(err);
@@ -873,6 +876,7 @@ export default function Orders() {
       alert('อนุมัติและออกเลขที่คำสั่งเรียบร้อยแล้ว');
       setIsApprovalModalOpen(false);
       fetchDocs();
+      window.dispatchEvent(new Event('refresh-saraban-badges'));
     } catch (err: any) {
       alert('ไม่สามารถอนุมัติได้: ' + err.message);
     } finally {
@@ -908,6 +912,7 @@ export default function Orders() {
       alert('บันทึกคำสั่งส่งกลับแก้ไขเรียบร้อยแล้ว');
       setIsApprovalModalOpen(false);
       fetchDocs();
+      window.dispatchEvent(new Event('refresh-saraban-badges'));
     } catch (err: any) {
       alert('ล้มเหลว: ' + err.message);
     } finally {

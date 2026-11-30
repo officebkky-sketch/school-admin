@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { supabase } from '../lib/supabase';
 import { useAuth } from '../contexts/AuthContext';
 import { uploadToSupabase } from '../lib/storage';
+import SignatureStudioModal from '../components/SignatureStudioModal';
 import { 
   User, 
   Mail, 
@@ -14,7 +15,8 @@ import {
   MessageCircle,
   ExternalLink,
   Trash2,
-  Send
+  Send,
+  PenTool
 } from 'lucide-react';
 
 export default function Profile() {
@@ -23,6 +25,7 @@ export default function Profile() {
   const [displayName, setDisplayName] = useState('');
   const [selectedSignature, setSelectedSignature] = useState<File | null>(null);
   const [sigPreviewUrl, setSigPreviewUrl] = useState<string | null>(null);
+  const [isSigStudioOpen, setIsSigStudioOpen] = useState(false);
   const [teacherInfo, setTeacherInfo] = useState<any>(null);
   const [lineLink, setLineLink] = useState('');
   const [telegramBotUsername, setTelegramBotUsername] = useState('');
@@ -314,9 +317,18 @@ export default function Profile() {
 
             {/* Signature Upload */}
             <div className="space-y-4 pt-4 border-t border-slate-50">
-              <div className="flex items-center gap-2 text-slate-800">
-                <ImageIcon size={20} className="text-brand-primary" />
-                <h4 className="font-black text-sm uppercase tracking-wider">ลายเซ็นดิจิทัลส่วนตัว</h4>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-slate-800">
+                <div className="flex items-center gap-2">
+                  <ImageIcon size={20} className="text-brand-primary" />
+                  <h4 className="font-black text-sm uppercase tracking-wider">ลายเซ็นดิจิทัลส่วนตัว</h4>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIsSigStudioOpen(true)}
+                  className="px-3.5 py-2 rounded-xl bg-brand-primary/10 hover:bg-brand-primary text-brand-primary hover:text-white text-xs font-black transition-all flex items-center gap-1.5"
+                >
+                  <PenTool size={14} /> สตูดิโอลายเซ็น (วาด / ตัดพื้นขาว)
+                </button>
               </div>
               
               <div className="flex flex-col items-center justify-center gap-6 p-8 bg-slate-50 rounded-[32px] border-2 border-dashed border-slate-200 relative group overflow-hidden">
@@ -339,8 +351,7 @@ export default function Profile() {
                     <Trash2 size={16} />
                  </div>
                  <p className="text-[10px] text-amber-800 font-bold leading-relaxed">
-                   คำแนะนำ: ควรใช้ภาพถ่ายลายเซ็นจากปากกาสีน้ำเงินหรือดำ บนกระดาษขาวล้วน <br/>
-                   ระบบจะนำไปประทับตราอัตโนมัติในส่วนของ "เกษียณเสนอ" (ซ้ายล่าง) ของหนังสือรับ
+                   คำแนะนำ: กดปุ่ม <strong>"สตูดิโอลายเซ็น"</strong> เพื่อวาดลายเซ็นบนจอ หรืออัปโหลดภาพถ่ายลายเซ็นบนกระดาษขาวแล้วระบบจะตัดพื้นหลังเป็น PNG โปร่งใสให้อัตโนมัติ (อย่าลืมกด "บันทึกการเปลี่ยนแปลง" ด้านล่างหลังเลือกเสร็จ)
                  </p>
               </div>
             </div>
@@ -355,6 +366,17 @@ export default function Profile() {
           </form>
         </div>
       </div>
+
+      <SignatureStudioModal
+        isOpen={isSigStudioOpen}
+        onClose={() => setIsSigStudioOpen(false)}
+        storageScopeKey={user?.id || 'profile'}
+        initialSignatureUrl={sigPreviewUrl}
+        onConfirm={(file, previewUrl) => {
+          setSelectedSignature(file);
+          setSigPreviewUrl(previewUrl);
+        }}
+      />
     </div>
   );
 }

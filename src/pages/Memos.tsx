@@ -9,6 +9,7 @@ import { formatDateDMY } from '../lib/dateUtils';
 import Modal from '../components/Modal';
 import { DocVerificationBadge, DocVerificationCard } from '../components/DocVerificationCard';
 import { DocumentNumberingService } from '../services/documentNumberingService';
+import EndorsementQuickBank from '../components/EndorsementQuickBank';
 
 import { 
   Search, 
@@ -151,6 +152,7 @@ export default function Memos() {
       if (error) throw error;
       alert(`อัปเดตสถานะเป็น ${newStatus === 'approved' ? 'อนุมัติ' : 'ไม่อนุมัติ'} เรียบร้อยแล้ว`);
       fetchDocs();
+      window.dispatchEvent(new Event('refresh-saraban-badges'));
     } catch (err: any) {
       alert('ไม่สามารถอัปเดตสถานะได้: ' + err.message);
     }
@@ -225,6 +227,7 @@ export default function Memos() {
       alert('บันทึกการอนุมัติและลายเซ็นเรียบร้อยแล้ว');
       setIsApprovalModalOpen(false);
       fetchDocs();
+      window.dispatchEvent(new Event('refresh-saraban-badges'));
     } catch (err: any) {
       alert('ไม่สามารถบันทึกการอนุมัติได้: ' + err.message);
     } finally {
@@ -279,6 +282,7 @@ export default function Memos() {
       alert('บันทึกข้อมูลส่งกลับแก้ไขเรียบร้อยแล้ว');
       setIsApprovalModalOpen(false);
       fetchDocs();
+      window.dispatchEvent(new Event('refresh-saraban-badges'));
     } catch (err: any) {
       alert('ล้มเหลว: ' + err.message);
     } finally {
@@ -522,6 +526,7 @@ export default function Memos() {
       if (error) throw error;
       alert('ลบข้อมูลและไฟล์เรียบร้อยแล้ว');
       fetchDocs();
+      window.dispatchEvent(new Event('refresh-saraban-badges'));
     } catch (err: any) {
       alert('ลบไม่สำเร็จ: ' + err.message);
     }
@@ -553,6 +558,7 @@ export default function Memos() {
       setSelectedDocForAttach(null);
       setAttachFile(null);
       fetchDocs();
+      window.dispatchEvent(new Event('refresh-saraban-badges'));
     } catch (err: any) {
       console.error(err);
       alert('แนบไฟล์ไม่สำเร็จ: ' + err.message);
@@ -704,6 +710,7 @@ export default function Memos() {
       setIsModalOpen(false);
       resetForm();
       fetchDocs();
+      window.dispatchEvent(new Event('refresh-saraban-badges'));
       alert('บันทึกบันทึกข้อความเรียบร้อยแล้ว');
     } catch (err: any) {
       console.error(err);
@@ -1020,6 +1027,12 @@ export default function Memos() {
 
           <div className="space-y-2">
             <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest ml-1">ความเห็นเพิ่มเติม / สั่งการ ผอ.</label>
+            <EndorsementQuickBank
+              mode="director"
+              currentValue={directorOpinion}
+              onSelect={(txt) => setDirectorOpinion(txt)}
+              userId={user?.id}
+            />
             <textarea 
               placeholder="ระบุข้อความสั่งการหรือความเห็นเพิ่มเติมสำหรับพิมพ์ลงท้ายเอกสาร (เช่น อนุมัติให้ดำเนินการได้, มอบหมายงานการเงินเบิกจ่ายให้ถูกต้อง)..." 
               className="w-full p-4 bg-white border border-slate-200 rounded-2xl font-bold text-sm focus:ring-2 focus:ring-brand-primary/10 outline-none transition-all" 

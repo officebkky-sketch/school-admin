@@ -89,6 +89,7 @@ function App() {
   const [schoolLogo, setSchoolLogo] = useState('');
   const [localGovName, setLocalGovName] = useState('');
   const [showPasswordReset, setShowPasswordReset] = useState(false);
+  const [badges, setBadges] = useState({ incoming: 0, memos: 0, orders: 0, tasks: 0 });
   
   // ตรวจจับ URL สำหรับผู้ปกครองเข้าดูผลการเรียนโดยตรง (?portal=grades หรือ ?tab=grades)
   const [showGradePortal, setShowGradePortal] = useState(() => {
@@ -224,6 +225,68 @@ function App() {
   const isGuest = profile?.role === 'guest' || !profile?.role;
 
   useEffect(() => {
+    let cancelled = false;
+    async function fetchBadges() {
+      const activeProfile = getActiveSchoolProfile();
+      if (!user || !profile || isGuest || !activeProfile) {
+        if (!cancelled) setBadges({ incoming: 0, memos: 0, orders: 0, tasks: 0 });
+        return;
+      }
+
+      const canAccessReg = isAdmin || isDirector || Boolean(profile?.extra_permissions?.access_administrative);
+
+      try {
+        const [inRes, ordRes, memoRes, taskCount] = await Promise.all([
+          canAccessReg
+            ? (isDirector
+                ? supabase.from('incoming_docs').select('id', { count: 'exact', head: true }).eq('status', 'pending')
+                : supabase.from('incoming_docs').select('id', { count: 'exact', head: true }).in('status', ['pending', 'waiting_proposal']))
+            : Promise.resolve({ count: 0 }),
+          canAccessReg
+            ? supabase.from('orders').select('id', { count: 'exact', head: true }).eq('status', 'pending')
+            : Promise.resolve({ count: 0 }),
+          (isDirector || canAccessReg)
+            ? supabase.from('memos').select('id', { count: 'exact', head: true }).eq('status', 'pending')
+            : supabase.from('memos').select('id', { count: 'exact', head: true }).eq('status', 'pending').eq('created_by', user.id),
+          (async () => {
+            if (isDirector) {
+              const { count } = await supabase.from('doc_assignments').select('id', { count: 'exact', head: true }).in('status', ['pending', 'acknowledged', 'completed']);
+              return count || 0;
+            }
+            if (profile?.email) {
+              const { data: myT } = await supabase.from('teachers').select('id').eq('email', profile.email).maybeSingle();
+              if (myT?.id) {
+                const { count } = await supabase.from('doc_assignments').select('id', { count: 'exact', head: true }).eq('assignee_id', myT.id).in('status', ['pending', 'acknowledged']);
+                return count || 0;
+              }
+            }
+            return 0;
+          })(),
+        ]);
+
+        if (!cancelled) {
+          setBadges({
+            incoming: inRes?.count || 0,
+            orders: ordRes?.count || 0,
+            memos: memoRes?.count || 0,
+            tasks: taskCount || 0,
+          });
+        }
+      } catch (err) {
+        console.warn('Error fetching sidebar badges:', err);
+      }
+    }
+
+    fetchBadges();
+    const handleRefresh = () => { fetchBadges(); };
+    window.addEventListener('refresh-saraban-badges', handleRefresh);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('refresh-saraban-badges', handleRefresh);
+    };
+  }, [user, profile, activeTab, isAdmin, isDirector, isGuest]);
+
+  useEffect(() => {
     if (isGuest && activeTab !== 'dashboard') {
       setActiveTab('dashboard');
       return;
@@ -330,12 +393,12 @@ function App() {
               {canAccessReports && <SidebarItem icon={<BarChart3 size={20} />} label="ระบบรายงานอัจฉริยะ" active={activeTab === 'reports'} onClick={() => setActiveTab('reports')} />}
 
               <div className="py-2 text-[10px] font-bold text-slate-400 uppercase tracking-widest px-3 mt-4 text-[9px]">งานสารบรรณ</div>
-              {canAccessRegistration && <SidebarItem icon={<FileDown size={20} />} label="หนังสือรับ" active={activeTab === 'incoming'} onClick={() => setActiveTab('incoming')} />}
+              {canAccessRegistration && <SidebarItem icon={<FileDown size={20} />} label="หนังสือรับ" active={activeTab === 'incoming'} onClick={() => setActiveTab('incoming')} badge={badges.incoming} />}
               {canAccessRegistration && <SidebarItem icon={<FileUp size={20} />} label="หนังสือส่ง" active={activeTab === 'outgoing'} onClick={() => setActiveTab('outgoing')} />}
-              {canAccessRegistration && <SidebarItem icon={<Book size={20} />} label="คำสั่ง" active={activeTab === 'orders'} onClick={() => setActiveTab('orders')} />}
+              {canAccessRegistration && <SidebarItem icon={<Book size={20} />} label="คำสั่ง" active={activeTab === 'orders'} onClick={() => setActiveTab('orders')} badge={badges.orders} />}
               {canAccessRegistration && <SidebarItem icon={<FileCheck size={20} />} label="หนังสือรับรอง" active={activeTab === 'certificates'} onClick={() => setActiveTab('certificates')} />}
-              <SidebarItem icon={<MessageSquare size={20} />} label="บันทึกข้อความ" active={activeTab === 'memos'} onClick={() => setActiveTab('memos')} />
-              <SidebarItem icon={<ClipboardList size={20} />} label="ติดตามงาน/สั่งการ" active={activeTab === 'tasks'} onClick={() => setActiveTab('tasks')} />
+              <SidebarItem icon={<MessageSquare size={20} />} label="บันทึกข้อความ" active={activeTab === 'memos'} onClick={() => setActiveTab('memos')} badge={badges.memos} />
+              <SidebarItem icon={<ClipboardList size={20} />} label="ติดตามงาน/สั่งการ" active={activeTab === 'tasks'} onClick={() => setActiveTab('tasks')} badge={badges.tasks} />
               <SidebarItem icon={<Award size={20} />} label="สรุปสารบรรณประจำปี" active={activeTab === 'annual_saraban'} onClick={() => setActiveTab('annual_saraban')} />
 
               <div className="py-2 text-[10px] font-bold text-slate-400 uppercase tracking-widest px-3 mt-4 text-[9px]">นวัตกรรม AI</div>
@@ -584,16 +647,30 @@ interface SidebarItemProps {
   label: string;
   active: boolean;
   onClick: () => void;
+  badge?: number;
 }
 
-function SidebarItem({ icon, label, active, onClick }: SidebarItemProps) {
+function SidebarItem({ icon, label, active, onClick, badge }: SidebarItemProps) {
   return (
     <button onClick={onClick} className={`flex items-center justify-between w-full px-4 py-3.5 rounded-2xl transition-all group ${active ? 'bg-brand-primary text-white shadow-lg shadow-green-100 scale-[1.02]' : 'text-slate-500 hover:bg-slate-50 hover:text-slate-800'}`}>
-      <div className="flex items-center gap-3">
-        <span className={active ? 'text-white' : 'text-slate-400 group-hover:text-slate-600'}>{icon}</span>
-        <span className="text-sm font-bold">{label}</span>
+      <div className="flex items-center gap-3 min-w-0">
+        <span className={active ? 'text-white shrink-0' : 'text-slate-400 group-hover:text-slate-600 shrink-0'}>{icon}</span>
+        <span className="text-sm font-bold truncate">{label}</span>
       </div>
-      {active && <ChevronRight size={14} />}
+      <div className="flex items-center gap-1.5 shrink-0">
+        {typeof badge === 'number' && badge > 0 && (
+          <span
+            className={`min-w-[20px] h-5 px-1.5 rounded-full text-[10px] font-black inline-flex items-center justify-center tabular-nums ${
+              active
+                ? 'bg-white text-brand-primary shadow-xs'
+                : 'bg-rose-500 text-white shadow-xs shadow-rose-200'
+            }`}
+          >
+            {badge > 99 ? '99+' : badge}
+          </span>
+        )}
+        {active && <ChevronRight size={14} />}
+      </div>
     </button>
   );
 }

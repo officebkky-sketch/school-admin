@@ -201,6 +201,7 @@ export default function TaskManagement() {
       }
       
       await fetchTasks();
+      window.dispatchEvent(new Event('refresh-saraban-badges'));
     } catch (err: any) {
       alert('ปรับปรุงสถานะไม่สำเร็จ: ' + err.message);
     } finally {
@@ -244,6 +245,7 @@ export default function TaskManagement() {
       setReportText('');
       setReportFiles([]);
       await fetchTasks();
+      window.dispatchEvent(new Event('refresh-saraban-badges'));
       alert('ส่งรายงานผลและแจ้งเตือนเรียบร้อยแล้ว');
     } catch (err: any) {
       alert('ส่งรายงานไม่สำเร็จ: ' + err.message);
@@ -278,6 +280,7 @@ export default function TaskManagement() {
       setIsFeedbackModalOpen(false);
       setFeedbackText('');
       fetchTasks();
+      window.dispatchEvent(new Event('refresh-saraban-badges'));
     }
     setIsSaving(false);
   }
@@ -296,6 +299,7 @@ export default function TaskManagement() {
     if (!error) {
       alert('ดึงงานกลับเรียบร้อยแล้ว');
       fetchTasks();
+      window.dispatchEvent(new Event('refresh-saraban-badges'));
     } else {
       alert('ไม่สามารถดึงงานกลับได้: ' + error.message);
     }
