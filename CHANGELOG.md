@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.4.0] - 2026-11-30
+### Added & Enhanced
+- **ระบบลาก-ย่อขยายตำแหน่งตราประทับบน PDF จริง (`src/components/PdfStampPlacer.tsx`, `src/lib/pdfService.ts`, `src/pages/IncomingDocs.tsx`)**:
+  - รองรับการลากวางและปรับขนาดกรอบตราประทับ 3 จุด (`เลขรับ/ชั้นความเร็ว`, `เกษียณเสนอ`, `คำสั่ง ผอ./ลายเซ็น`) บนหน้าเอกสาร PDF จริงแบบ Interactive
+  - รองรับเอกสารหลายหน้าและหน้า PDF ที่ถูกหมุน 90° / 180° / 270° พร้อมสำรองไฟล์ต้นฉบับ (`original_file_url`) และเก็บพิกัด (`receipt_pos`, `proposal_pos`, `director_pos`) ใน `incoming_docs.remark`
+- **สตูดิโอลายเซ็นดิจิทัล (`src/components/SignatureStudioModal.tsx`, `src/pages/Profile.tsx`, `src/pages/Settings.tsx`)**:
+  - วาดลายเซ็นสดบนจอ หรืออัปโหลดภาพถ่ายลายเซ็นบนกระดาษขาวเพื่อตัดพื้นหลังเป็น PNG โปร่งใสพร้อม Auto-Trim, เลือกสีหมึก, ข้อความใต้ลายเซ็น, และคลังลายเซ็นส่วนตัว (สูงสุด 10 แบบ)
+- **คลังคำเกษียณสำเร็จรูปคลิกเดียว (`src/components/EndorsementQuickBank.tsx`, `src/pages/IncomingDocs.tsx`, `src/pages/Memos.tsx`)**:
+  - เติมคำเกษียณ/สั่งการมาตรฐาน ปุ่มมอบหมายครูที่ AI แนะนำ และบันทึก/ลบข้อความใช้บ่อยส่วนตัวแยกตามบัญชีผู้ใช้
+- **ตัวเลขแจ้งเตือนงานค้างบนแถบเมนู (`src/App.tsx`, `src/pages/IncomingDocs.tsx`, `src/pages/Memos.tsx`, `src/pages/Orders.tsx`, `src/pages/TaskManagement.tsx`)**:
+  - แสดง Badge จำนวนงานค้างของเมนู `หนังสือรับ`, `คำสั่ง`, `บันทึกข้อความ`, และ `ติดตามงาน/สั่งการ` พร้อมอัปเดตทันทีผ่าน `refresh-saraban-badges`
+
+### Fixed & Synced
+- **ซิงค์ระบบประทับตรา ผอ. ระหว่างหน้าเว็บกับ Telegram / LINE Webhook (`src/lib/pdfService.ts`, `api/telegram-webhook.ts`, `api/line-webhook.ts`)**:
+  - รวมตรรกะการอ่านพิกัด (`resolveDirectorPlacementFromRemark`), การวาดตรา ผอ. รองรับหน้าหมุน + ตัดคำไทย `Intl.Segmenter` (`applyDirectorStampWithFont`), การตรวจจับ PNG จาก Magic Bytes + `scaleToFit`, และ `formatThaiDate` ที่ไม่คลาดเคลื่อนตาม Timezone
+  - เพิ่มการระบุวันที่ประทับตราฝั่ง Server ตามเขตเวลา `Asia/Bangkok` และปรับ `import ... from '../src/lib/pdfService.js'` ให้ตรงตามมาตรฐาน Node 24 ESM
+  - Production Deploy (`officebkky-school-admin/school-admin`, `https://school-admin-psi.vercel.app`) สำเร็จผ่าน Remote Build (`dpl_ArUdATfrZwghrqQo39rgN3wd6RKa`) — แก้ปัญหา `.env.production.local` ที่มีค่า Sensitive ว่างจากการ pull มาทับ `.env` ระหว่าง local `--prebuilt` build
+
 ## [1.3.2] - 2026-08-21
 ### Fixed & Enhanced
 - **Vercel Serverless Dual-Runtime & Self-Contained Functions**:
