@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react';
 import { supabase, type SchoolProfile, initSupabase } from '../lib/supabase';
+import { getVercelBaseUrl, normalizePublicHttpUrl } from '../lib/telegramNotify';
 import { ArrowLeft, Mail, Loader2, CheckCircle2, School, RefreshCw } from 'lucide-react';
 
 interface ForgotPasswordViewProps {
@@ -56,9 +57,9 @@ export default function ForgotPasswordView({
     setError(null);
 
     try {
-      // ดึง redirectTo URL ตามโรงเรียนที่เลือก (Multi-school aware)
+      // ดึง redirectTo URL ตามโรงเรียนที่เลือก (Multi-school aware + Electron file:// safe)
       const activeProfile = profiles.find((p) => p.id === localSchoolId);
-      const baseUrl = activeProfile?.vercelUrl || window.location.origin;
+      const baseUrl = normalizePublicHttpUrl(activeProfile?.vercelUrl) || getVercelBaseUrl();
       const redirectTo = baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`;
 
       const { error: resetError } = await supabase.auth.resetPasswordForEmail(email, {
@@ -82,7 +83,7 @@ export default function ForgotPasswordView({
     setError(null);
     try {
       const activeProfile = profiles.find((p) => p.id === localSchoolId);
-      const baseUrl = activeProfile?.vercelUrl || window.location.origin;
+      const baseUrl = normalizePublicHttpUrl(activeProfile?.vercelUrl) || getVercelBaseUrl();
       const redirectTo = baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`;
 
       const { error: resetError } = await supabase.auth.resetPasswordForEmail(email, {

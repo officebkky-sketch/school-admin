@@ -4,7 +4,7 @@ import { supabase } from '../lib/supabase';
 import { uploadFile, deleteFileFromDrive } from '../lib/storage';
 import { useAuth } from '../contexts/AuthContext';
 import { sendLineNotification, sendInteractiveFlexMessage } from '../lib/lineNotify';
-import { sendTelegramNotification, escapeHtml } from '../lib/telegramNotify';
+import { sendTelegramNotification, escapeHtml, getVercelBaseUrl } from '../lib/telegramNotify';
 import { generateAIDraft } from '../lib/aiService';
 import { formatDateDMY } from '../lib/dateUtils';
 import {
@@ -192,7 +192,7 @@ export default function Orders() {
     // Verification QR Code URL
     const verifyUrl = data.file_url 
       ? data.file_url 
-      : `${window.location.origin}/#/orders?order_number=${encodeURIComponent(data.order_number || '')}&year=${dateObj.getFullYear() + 543}`;
+      : `${getVercelBaseUrl()}/#/orders?order_number=${encodeURIComponent(data.order_number || '')}&year=${dateObj.getFullYear() + 543}`;
     const qrCodeUrl = `https://api.qrserver.com/v1/create-qr-code/?size=150x150&data=${encodeURIComponent(verifyUrl)}&format=svg`;
 
     const resolvedCommittees = (data.committees || []).map((c: any) => {
@@ -1475,7 +1475,7 @@ ${groups.map(g => `<duty name="${g}">
       {/* Modal: QR Code ตรวจสอบเอกสารคำสั่ง */}
       <Modal isOpen={isQrModalOpen} onClose={() => setIsQrModalOpen(false)} title="📱 QR Code ตรวจสอบเอกสารคำสั่ง">
         {selectedDocForQr && (() => {
-          const verifyUrl = `${window.location.origin}/?portal=verify&type=order&id=${encodeURIComponent(selectedDocForQr.id || '')}&num=${encodeURIComponent(selectedDocForQr.order_number || '')}`;
+          const verifyUrl = `${getVercelBaseUrl()}/?portal=verify&type=order&id=${encodeURIComponent(selectedDocForQr.id || '')}&num=${encodeURIComponent(selectedDocForQr.order_number || '')}`;
           const qrImgUrl = `https://api.qrserver.com/v1/create-qr-code/?size=250x250&data=${encodeURIComponent(verifyUrl)}&format=png`;
 
           return (

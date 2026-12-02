@@ -1,4 +1,5 @@
-import { supabase, getActiveSchoolProfile } from './supabase';
+import { supabase } from './supabase';
+import { getVercelBaseUrl } from './telegramNotify';
 
 interface Attachment {
   label: string;
@@ -6,32 +7,7 @@ interface Attachment {
 }
 
 function getWebhookUrl(): string {
-  let vercelBaseUrl = '';
-  const isWebUrl = typeof window !== 'undefined' && 
-                    window.location && 
-                    window.location.origin && 
-                    window.location.protocol.startsWith('http') &&
-                    !window.location.origin.includes('localhost') && 
-                    !window.location.origin.includes('127.0.0.1');
-
-  if (isWebUrl) {
-    vercelBaseUrl = window.location.origin;
-  } else {
-    const profile = getActiveSchoolProfile();
-    vercelBaseUrl = profile?.vercelUrl || 'https://school-admin-psi.vercel.app';
-  }
-
-  if (!vercelBaseUrl || vercelBaseUrl.includes('localhost') || vercelBaseUrl.includes('127.0.0.1')) {
-    vercelBaseUrl = 'https://school-admin-psi.vercel.app';
-  }
-
-  if (vercelBaseUrl && !vercelBaseUrl.startsWith('http://') && !vercelBaseUrl.startsWith('https://')) {
-    vercelBaseUrl = `https://${vercelBaseUrl}`;
-  }
-  if (vercelBaseUrl.endsWith('/')) {
-    vercelBaseUrl = vercelBaseUrl.slice(0, -1);
-  }
-  return `${vercelBaseUrl}/api/line-webhook`;
+  return `${getVercelBaseUrl()}/api/line-webhook`;
 }
 
 /**

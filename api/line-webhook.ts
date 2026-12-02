@@ -8,6 +8,11 @@ import {
   type DirectorStampData,
 } from '../src/lib/pdfService.js';
 import {
+  cleanupTempDocsPaths,
+  fetchWithTimeout,
+  uploadStampedPdfWithGasFallback,
+} from '../src/lib/gasUpload.js';
+import {
   fetchExecutiveRecipientProfiles,
   fetchExecutiveSettingsAndActingProfile,
   hasExecutiveAuthority,
@@ -509,14 +514,24 @@ async function callOpenAI(system: string, user: string, apiKey: string): Promise
   return "";
 }
 
-async function replyToLine(replyToken: string, text: string) {
+async function replyToLine(replyToken: string, text: string): Promise<boolean> {
   const token = process.env.LINE_CHANNEL_ACCESS_TOKEN;
-  if (!token || !text) return;
-  await fetch('https://api.line.me/v2/bot/message/reply', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
-    body: JSON.stringify({ replyToken, messages: [{ type: 'text', text: text.substring(0, 5000) }] })
-  });
+  if (!token || !text || !replyToken) return false;
+  try {
+    const res = await fetchWithTimeout('https://api.line.me/v2/bot/message/reply', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
+      body: JSON.stringify({ replyToken, messages: [{ type: 'text', text: text.substring(0, 5000) }] })
+    }, 10000);
+    if (!res.ok) {
+      console.warn('[LINE REPLY] HTTP error:', res.status);
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.warn('[LINE REPLY] Error:', err);
+    return false;
+  }
 }
 
 function extractClassLevel(text: string): string | null {
@@ -1006,7 +1021,8 @@ async function pushToLine(toId: string | undefined, text: string) {
       const { data: settings } = await supabaseAdmin
         .from('settings')
         .select('line_group_id')
-        .single();
+        .limit(1)
+        .maybeSingle();
       target = settings?.line_group_id || process.env.LINE_GROUP_ID || '';
     } catch (e) {
       target = process.env.LINE_GROUP_ID || '';
@@ -1015,14 +1031,14 @@ async function pushToLine(toId: string | undefined, text: string) {
 
   if (!target || !text) return;
   try {
-    await fetch('https://api.line.me/v2/bot/message/push', {
+    await fetchWithTimeout('https://api.line.me/v2/bot/message/push', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
       body: JSON.stringify({
         to: target,
         messages: [{ type: 'text', text: text.substring(0, 5000) }]
       })
-    });
+    }, 10000);
   } catch (err) { console.error('Push text error:', err); }
 }
 
@@ -1036,7 +1052,8 @@ async function pushToLineFlex(toId: string | undefined, altText: string, content
       const { data: settings } = await supabaseAdmin
         .from('settings')
         .select('line_group_id')
-        .single();
+        .limit(1)
+        .maybeSingle();
       target = settings?.line_group_id || process.env.LINE_GROUP_ID || '';
     } catch (e) {
       target = process.env.LINE_GROUP_ID || '';
@@ -1045,14 +1062,14 @@ async function pushToLineFlex(toId: string | undefined, altText: string, content
 
   if (!target || !contents) return;
   try {
-    await fetch('https://api.line.me/v2/bot/message/push', {
+    await fetchWithTimeout('https://api.line.me/v2/bot/message/push', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
       body: JSON.stringify({
         to: target,
         messages: [{ type: 'flex', altText: altText.substring(0, 400), contents }]
       })
-    });
+    }, 10000);
   } catch (err) { console.error('Push Flex error:', err); }
 }
 
@@ -1081,7 +1098,7 @@ async function loadServerThaiFontBytes(): Promise<ArrayBuffer> {
   const remoteFontUrl = process.env.VERCEL_URL
     ? `https://${process.env.VERCEL_URL}/fonts/THSarabunNew.ttf`
     : 'https://cdn.jsdelivr.net/gh/lazywasabi/thai-web-fonts@master/fonts/THSarabunNew/THSarabunNew.ttf';
-  const res = await fetch(remoteFontUrl);
+  const res = await fetchWithTimeout(remoteFontUrl, {}, 8000);
   if (!res.ok) throw new Error(`Failed to fetch remote font from ${remoteFontUrl}: status ${res.status}`);
   return await res.arrayBuffer();
 }
@@ -1101,16 +1118,28 @@ export async function applyStampsOnServer(pdfBuffer: ArrayBuffer, directorData: 
 // --------------------------------------------------------------------
 
 async function executeDocAssignment(docId: string, teacherId: string, instruction: string, replyToken: string, profile: any) {
+  const sendDirectorNotice = async (msg: string) => {
+    const replied = await replyToLine(replyToken, msg);
+    if (!replied && profile?.line_user_id) {
+      await pushToLine(profile.line_user_id, msg);
+    }
+  };
+
   try {
     // 1. ดึงข้อมูลหนังสือรับ
     const { data: doc } = await supabaseAdmin
       .from('incoming_docs')
       .select('*')
       .eq('id', docId)
-      .single();
+      .maybeSingle();
 
     if (!doc) {
       await replyToLine(replyToken, '❌ ไม่พบข้อมูลหนังสือรับชิ้นนี้ในระบบค่ะ');
+      return;
+    }
+
+    if (doc.status && doc.status !== 'pending' && doc.status !== 'waiting_proposal') {
+      await replyToLine(replyToken, `⚠️ หนังสือรับเรื่อง "${doc.subject}" ได้รับการเกษียณสั่งการไปเรียบร้อยแล้วค่ะ`);
       return;
     }
 
@@ -1119,7 +1148,7 @@ async function executeDocAssignment(docId: string, teacherId: string, instructio
       .from('teachers')
       .select('*')
       .eq('id', teacherId)
-      .single();
+      .maybeSingle();
 
     if (!teacher) {
       await replyToLine(replyToken, '❌ ไม่พบข้อมูลคุณครูในระบบค่ะ');
@@ -1139,9 +1168,11 @@ async function executeDocAssignment(docId: string, teacherId: string, instructio
 
     // 3. เริ่มดำเนินการประทับตรา PDF บน server (ถ้าเป็นไฟล์ PDF และอยู่บน Supabase)
     let finalFileUrl = doc.file_url;
+    let cleanupPaths: string[] = [];
+    let tempStampedPath: string | null = null;
     if (doc.file_url && doc.file_url.includes('supabase.co') && doc.file_url.toLowerCase().includes('.pdf')) {
       try {
-        const fileRes = await fetch(doc.file_url);
+        const fileRes = await fetchWithTimeout(doc.file_url, {}, 15000);
         if (fileRes.ok) {
           const pdfBuffer = await fileRes.arrayBuffer();
           const bkkDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Bangkok' }).format(new Date());
@@ -1154,69 +1185,16 @@ async function executeDocAssignment(docId: string, teacherId: string, instructio
             signatureUrl: resolvedSigner.signatureUrl,
           });
 
-          // อัปโหลดไฟล์ประทับตราทับไปที่ Supabase Storage ก่อนเพื่อสำรองข้อมูลชั่วคราว
-          const pathSegments = doc.file_url.split('/');
-          const fileName = pathSegments[pathSegments.length - 1].split('?')[0];
-          
-          await supabaseAdmin
-            .storage
-            .from('temp_docs')
-            .upload(fileName, stampedBytes, { contentType: 'application/pdf', upsert: true });
-
-          // ดึง publicUrl จาก Supabase ไว้ก่อน (เป็น Fallback กรณี Google Drive อัปโหลดไม่ผ่าน)
-          const { data: publicData } = supabaseAdmin
-            .storage
-            .from('temp_docs')
-            .getPublicUrl(fileName);
-          
-          if (publicData?.publicUrl) {
-            finalFileUrl = `${publicData.publicUrl}?t=${Date.now()}`;
-          }
-
-          // ดำเนินการอัปโหลดขึ้น Google Drive ผ่าน Google Apps Script (GAS)
-          const gasUrl = process.env.VITE_GAS_URL || 'https://script.google.com/macros/s/AKfycbzvITJ2HwYAB3tlDDbnjv52b97goxigd2KzNGSIu3jfnlNIpZyNB4hC2nCg_0lxek9E/exec';
-          const base64 = Buffer.from(stampedBytes).toString('base64');
-          const sanitizedSubject = (doc.subject || '').replace(/[\/\\?%*:|"<>]/g, '-').slice(0, 50);
-          const finalFileName = `${doc.doc_number || 'doc'}_เรื่อง_${sanitizedSubject || 'untitled'}.pdf`;
-
-          console.log(`[LINE WEBHOOK] Uploading stamped PDF to Google Drive via GAS: ${gasUrl}`);
-          try {
-            const driveRes = await fetch(gasUrl, {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json'
-              },
-              body: JSON.stringify({
-                folder: 'incoming',
-                filename: finalFileName,
-                mimeType: 'application/pdf',
-                base64: base64,
-                year: doc.doc_year || (new Date().getFullYear() + 543)
-              })
-            });
-
-            if (driveRes.ok) {
-              const driveResult = (await driveRes.json()) as any;
-              if (driveResult.status === 'success' && driveResult.url) {
-                finalFileUrl = driveResult.url;
-                console.log('Successfully uploaded to Google Drive from Webhook:', finalFileUrl);
-
-                // ลบไฟล์ชั่วคราวใน Supabase Storage เพื่อประหยัดพื้นที่เมื่อเก็บใน Drive สำเร็จแล้ว
-                try {
-                  await supabaseAdmin.storage.from('temp_docs').remove([fileName]);
-                  console.log('Cleaned up temporary Supabase file:', fileName);
-                } catch (cleanupErr) {
-                  console.warn('Failed to clean up temporary Supabase file:', cleanupErr);
-                }
-              } else {
-                console.error('GAS Upload failed on script side:', driveResult.message);
-              }
-            } else {
-              console.error('GAS Upload returned HTTP error status:', driveRes.status);
-            }
-          } catch (driveErr) {
-            console.error('Failed to communicate with GAS for Google Drive upload:', driveErr);
-          }
+          const uploadResult = await uploadStampedPdfWithGasFallback({
+            supabase: supabaseAdmin,
+            doc,
+            stampedBytes,
+            logTag: '[LINE WEBHOOK]',
+            gasTimeoutMs: 15000,
+          });
+          finalFileUrl = uploadResult.fileUrl;
+          cleanupPaths = uploadResult.cleanupPaths;
+          tempStampedPath = uploadResult.tempStampedPath;
         }
       } catch (pdfErr) {
         console.error('Server PDF Stamping failed:', pdfErr);
@@ -1224,14 +1202,25 @@ async function executeDocAssignment(docId: string, teacherId: string, instructio
       }
     }
 
-    // 4. อัปเดตตาราง incoming_docs
-    await supabaseAdmin
+    // 4. อัปเดตตาราง incoming_docs แบบ Atomic Claim กันการสั่งซ้ำ (รองรับหนังสือเวอร์ชันเก่าที่ status เป็น null)
+    const { data: claimedDocs, error: claimErr } = await supabaseAdmin
       .from('incoming_docs')
       .update({ 
         status: 'assigned',
         file_url: finalFileUrl
       })
-      .eq('id', docId);
+      .eq('id', docId)
+      .or('status.in.(pending,waiting_proposal),status.is.null')
+      .select('id');
+
+    if (claimErr) throw claimErr;
+    if (!claimedDocs || claimedDocs.length === 0) {
+      if (tempStampedPath) {
+        await cleanupTempDocsPaths(supabaseAdmin, [tempStampedPath], '[LINE WEBHOOK]');
+      }
+      await sendDirectorNotice(`⚠️ หนังสือรับเรื่อง "${doc.subject}" ถูกเกษียณสั่งการไปก่อนหน้านี้แล้วค่ะ`);
+      return;
+    }
 
     // 5. บันทึกประวัติ doc_assignments
     const { data: insertedAssigns, error: assignErr } = await supabaseAdmin
@@ -1244,8 +1233,20 @@ async function executeDocAssignment(docId: string, teacherId: string, instructio
       }])
       .select();
 
-    if (assignErr) throw assignErr;
+    if (assignErr) {
+      await supabaseAdmin
+        .from('incoming_docs')
+        .update({ status: doc.status || 'pending', file_url: doc.file_url })
+        .eq('id', docId);
+      if (tempStampedPath) {
+        await cleanupTempDocsPaths(supabaseAdmin, [tempStampedPath], '[LINE WEBHOOK]');
+      }
+      throw assignErr;
+    }
     const assignment = insertedAssigns?.[0];
+
+    // ลบไฟล์ชั่วคราวใน Supabase Storage หลังยืนยันการอัปเดตฐานข้อมูลสำเร็จแล้วเท่านั้น
+    await cleanupTempDocsPaths(supabaseAdmin, cleanupPaths, '[LINE WEBHOOK]');
 
     // 6. ลบ state LINE action state
     await supabaseAdmin
@@ -1253,9 +1254,9 @@ async function executeDocAssignment(docId: string, teacherId: string, instructio
       .delete()
       .eq('user_id', profile.line_user_id);
 
-    // 7. แจ้งยืนยัน ผอ. และ Push หาครู
+    // 7. แจ้งยืนยัน ผอ. (fallback เป็น pushToLine หาก replyToken หมดอายุระหว่างประมวลผล) และ Push หาครู
     const teacherName = `${teacher.prefix || ''}${teacher.first_name} ${teacher.last_name}`;
-    await replyToLine(replyToken, `✅ ทำการเกษียณสั่งการหนังสือเรื่อง "${doc.subject}" และมอบหมายงานให้คุณครู ${teacherName} เรียบร้อยแล้วค่ะ 🌸`);
+    await sendDirectorNotice(`✅ ทำการเกษียณสั่งการหนังสือเรื่อง "${doc.subject}" และมอบหมายงานให้คุณครู ${teacherName} เรียบร้อยแล้วค่ะ 🌸`);
 
     const personalMsg = `เรื่อง: ${doc.subject}\nเลขที่หนังสือ: ${doc.doc_number}\nคำสั่งการ: ${instruction}`;
     const lineActions = [
@@ -1330,7 +1331,7 @@ async function executeDocAssignment(docId: string, teacherId: string, instructio
     }
   } catch (err: any) {
     console.error('executeDocAssignment error:', err);
-    await replyToLine(replyToken, `❌ ดำเนินการไม่สำเร็จ: ${err.message}`);
+    await sendDirectorNotice(`❌ ดำเนินการไม่สำเร็จ: ${err.message}`);
   }
 }
 
@@ -1468,12 +1469,17 @@ async function handleStartAssign(event: any, params: URLSearchParams, profile: a
   try {
     const { data: doc } = await supabaseAdmin
       .from('incoming_docs')
-      .select('subject')
+      .select('subject, status')
       .eq('id', docId)
-      .single();
+      .maybeSingle();
 
     if (!doc) {
       await replyToLine(replyToken, '❌ ไม่พบข้อมูลหนังสือรับชิ้นนี้ค่ะ');
+      return;
+    }
+
+    if (doc.status && doc.status !== 'pending' && doc.status !== 'waiting_proposal') {
+      await replyToLine(replyToken, `⚠️ หนังสือรับเรื่อง "${doc.subject}" ได้รับการเกษียณสั่งการไปเรียบร้อยแล้วค่ะ`);
       return;
     }
 
@@ -1573,17 +1579,20 @@ async function handleConfirmAssign(event: any, params: URLSearchParams, profile:
   }
 
   if (instruction === 'manual') {
-    // บันทึก state เพื่อรอรับข้อความสั่งพิมพ์เอง
+    // ล้าง state เก่าก่อนบันทึก state ใหม่ เพื่อป้องกัน state ค้างซ้ำซ้อน
+    await supabaseAdmin.from('line_action_states').delete().eq('user_id', profile.line_user_id);
     await supabaseAdmin
       .from('line_action_states')
       .insert([{
         user_id: profile.line_user_id,
         action: 'awaiting_assign_instruction',
-        context: { doc_id: docId, teacher_id: teacherId }
+        context: { doc_id: docId, teacher_id: teacherId },
+        expires_at: new Date(Date.now() + 15 * 60 * 1000).toISOString()
       }]);
     await replyToLine(replyToken, '💬 กรุณาพิมพ์ข้อความคำสั่งการของคุณครูส่งเข้ามาในแชทนี้ได้เลยค่ะ 🌸');
   } else {
-    // รันการมอบหมายจริง
+    // ล้าง state เก่าและรันการมอบหมายจริง
+    await supabaseAdmin.from('line_action_states').delete().eq('user_id', profile.line_user_id);
     await executeDocAssignment(docId, teacherId, instruction, replyToken, profile);
   }
 }
@@ -1960,6 +1969,8 @@ async function handlePendingAction(event: any, pendingState: any, profile: any, 
     
     else if (action === 'awaiting_assign_instruction') {
       const { doc_id, teacher_id } = context;
+      // ล้าง state ทันทีก่อนรันงานหลัก เพื่อกันข้อความถัดไปชน state เดิม
+      await supabaseAdmin.from('line_action_states').delete().eq('id', stateId);
       // เรียกกระบวนการมอบหมายงานหลัก
       await executeDocAssignment(doc_id, teacher_id, userMsg, replyToken, profile);
     }

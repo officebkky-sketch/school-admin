@@ -3,7 +3,7 @@ import React, { useEffect, useState, useMemo } from 'react';
 import { supabase } from '../lib/supabase';
 import { uploadFile, deleteFileFromDrive } from '../lib/storage';
 import { useAuth } from '../contexts/AuthContext';
-import { sendTelegramNotification, escapeHtml } from '../lib/telegramNotify';
+import { sendTelegramNotification, escapeHtml, getVercelBaseUrl } from '../lib/telegramNotify';
 import { generateAIDraft } from '../lib/aiService';
 import { formatDateDMY } from '../lib/dateUtils';
 import Modal from '../components/Modal';
@@ -923,7 +923,7 @@ export default function Certificates() {
 
           {/* QR Code ตรวจสอบเอกสาร (ถ้าเปิดใช้งาน) */}
           {showQr && (() => {
-            const verifyUrl = `${window.location.origin}/?portal=verify&type=certificate&id=${encodeURIComponent(doc.id || '')}&num=${encodeURIComponent(doc.certificate_number || '')}`;
+            const verifyUrl = `${getVercelBaseUrl()}/?portal=verify&type=certificate&id=${encodeURIComponent(doc.id || '')}&num=${encodeURIComponent(doc.certificate_number || '')}`;
             const qrImgUrl = `https://api.qrserver.com/v1/create-qr-code/?size=120x120&data=${encodeURIComponent(verifyUrl)}&format=svg`;
             return (
               <div className="mt-4 pt-3 border-t border-slate-200 flex items-center justify-between text-[9pt] text-slate-500 font-sans print:flex">
@@ -1015,7 +1015,7 @@ export default function Certificates() {
 
         {/* ท้ายเอกสาร: QR Code ตรวจสอบความถูกต้อง */}
         {showQr && (() => {
-          const verifyUrl = `${window.location.origin}/?portal=verify&type=certificate&id=${encodeURIComponent(doc.id || '')}&num=${encodeURIComponent(doc.certificate_number || '')}`;
+          const verifyUrl = `${getVercelBaseUrl()}/?portal=verify&type=certificate&id=${encodeURIComponent(doc.id || '')}&num=${encodeURIComponent(doc.certificate_number || '')}`;
           const qrImgUrl = `https://api.qrserver.com/v1/create-qr-code/?size=120x120&data=${encodeURIComponent(verifyUrl)}&format=svg`;
           return (
             <div className="pt-4 border-t border-slate-200 flex items-center justify-between text-[10pt] text-slate-500 font-sans print:flex">
@@ -2699,7 +2699,7 @@ export default function Certificates() {
         title="📱 QR Code ตรวจสอบความถูกต้องของหนังสือรับรอง"
       >
         {selectedDocForQr && (() => {
-          const verifyUrl = `${window.location.origin}/?portal=verify&type=certificate&id=${encodeURIComponent(selectedDocForQr.id || '')}&num=${encodeURIComponent(selectedDocForQr.certificate_number || '')}`;
+          const verifyUrl = `${getVercelBaseUrl()}/?portal=verify&type=certificate&id=${encodeURIComponent(selectedDocForQr.id || '')}&num=${encodeURIComponent(selectedDocForQr.certificate_number || '')}`;
           const qrImgUrl = `https://api.qrserver.com/v1/create-qr-code/?size=250x250&data=${encodeURIComponent(verifyUrl)}&format=png`;
 
           return (

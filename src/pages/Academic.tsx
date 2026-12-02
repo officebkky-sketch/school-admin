@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { supabase } from '../lib/supabase';
 import { toast } from '../lib/toast';
+import { getVercelBaseUrl } from '../lib/telegramNotify';
 import { 
   BookOpen, 
   Plus, 
@@ -136,7 +137,8 @@ export default function Academic() {
           <a 
             href={
               import.meta.env.VITE_PP_APP_URL || 
-              (typeof window !== 'undefined' && (window.location.origin.includes('lime') || window.location.origin.includes('wtk'))
+              ((getVercelBaseUrl().includes('lime') || getVercelBaseUrl().includes('wtk') ||
+                (typeof window !== 'undefined' && (window.location.origin.includes('lime') || window.location.origin.includes('wtk'))))
                 ? 'https://school-grading-wtk.vercel.app'
                 : 'https://school-grading-pp56.vercel.app')
             } 

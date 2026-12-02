@@ -1,5 +1,26 @@
 # Changelog
 
+## [1.4.1] - 2026-12-02
+### Added & Enhanced
+- **ระบบผู้มีอำนาจลงนามรักษาการในตำแหน่งผู้อำนวยการ (Acting Director Support — `src/lib/directorIdentity.ts`, `src/pages/Settings.tsx`, `src/pages/Users.tsx`, `supabase_migration_20261202_acting_director.sql`)**:
+  - รองรับ 3 โหมดผู้บริหาร: ผู้อำนวยการตัวจริง (`director`), ครูในโรงเรียนรักษาการในตำแหน่ง ผอ. (`acting_internal`), และผู้อำนวยการโรงเรียนอื่นมารักษาการแทน (`acting_external`)
+  - รองรับตำแหน่งใต้ลายเซ็นแบบหลายบรรทัด (Multi-line Position Rendering) เช่น `ครูโรงเรียน... / รักษาการในตำแหน่งผู้อำนวยการโรงเรียน...` และ `ผู้อำนวยการโรงเรียน... / รักษาการในตำแหน่งผู้อำนวยการโรงเรียน...` ครอบคลุมตราประทับ PDF (`src/lib/pdfService.ts`, `src/components/PdfStampPlacer.tsx`), คำสั่ง, หนังสือรับรอง, บันทึกข้อความ และหนังสือส่ง
+  - รองรับการมอบสิทธิ์บทบาท `acting_director` และสลับคลังลายเซ็นรักษาการจากหน้าตั้งค่าระบบและหน้าจัดการผู้ใช้งาน พร้อมอัปเดตสิทธิ์ RLS Policy ระดับฐานข้อมูล
+- **ความครอบคลุมทุกช่องทางแจ้งเตือนและ AI (`api/telegram-webhook.ts`, `api/line-webhook.ts`, `api/ocr-process.ts`, `api/director-pending-reminder.ts`)**:
+  - รองรับการเกษียณ/อนุมัติหนังสือ, การประทับตราลายเซ็นรักษาการผ่าน Telegram/LINE Webhook, การคัดกรองผู้รับหนังสือด้วย AI OCR และสรุปงานค้างยามเช้าให้ผู้รักษาการในตำแหน่ง ผอ. โดยไม่เกิด Self-Assignment
+
+### Fixed (Telegram/LINE Webhook Timeout, Anti-Double-Stamp & Desktop Readiness)
+- **ป้องกันค้างระหว่างประทับตราจนสถานะไม่เปลี่ยนและไม่ส่งต่องาน (`src/lib/gasUpload.ts`, `src/lib/pdfService.ts`, `api/telegram-webhook.ts`, `api/line-webhook.ts`)**:
+  - เพิ่ม `fetchWithTimeout` จำกัดเวลารอ Google Apps Script (`15s`), โหลดฟอนต์/รูปลายเซ็น (`8s`), ดาวน์โหลดไฟล์ (`15s`) และส่ง API Telegram/LINE (`10s`) ไม่ให้ฟังก์ชันค้างจนหมดเวลา
+  - แยกบันทึก PDF ที่ประทับตราแล้วเป็นไฟล์ใหม่ (`dir_stamped_...`) ใน `temp_docs` แทนการเขียนทับไฟล์เดิม (กันตราซ้อนทับ) พร้อมคง URL ที่ประทับตราแล้วไว้ทันทีแม้ GAS ช้าหรือ Timeout และลบไฟล์ชั่วคราวเฉพาะหลัง DB commit สำเร็จ
+  - เพิ่ม Early Status Guard + Atomic Claim (`.or('status.in.(pending,waiting_proposal),status.is.null')`) + Rollback สถานะอัตโนมัติหากบันทึก `doc_assignments` ล้มเหลว, ล็อกปุ่มสั่งการทันทีระหว่างประมวลผล, และส่งแจ้งเข้ากลุ่มสำรองอัตโนมัติหากส่งแชทส่วนตัวครูไม่สำเร็จ
+- **ป้องกัน `file://` Origin Poisoning บนแอป Desktop Electron (`src/lib/telegramNotify.ts`, `src/lib/lineNotify.ts`, `src/lib/supabase.ts`)**:
+  - แก้ไข `getVercelBaseUrl()` และ `checkAndCreateDefaultProfile()` ให้ตรวจสอบโปรโตคอล `http(s)` และกรองค่า `file://`, `https://file://`, `null`, `localhost` ออก พร้อมซ่อมแซมโปรไฟล์ใน `localStorage` อัตโนมัติ ป้องกันไม่ให้แอป Electron ส่งคำสั่งตั้งค่า `setWebhook` ของ Telegram ผิดพลาด
+- **แก้ไขลิงก์ QR Code, รีเซ็ตรหัสผ่าน และระบบ ปพ.5-ปพ.6 บน Desktop (`src/pages/Certificates.tsx`, `src/pages/Orders.tsx`, `src/components/ForgotPasswordView.tsx`, `src/pages/Academic.tsx`, `src/pages/Reports.tsx`)**:
+  - เปลี่ยนจาก `window.location.origin` มาใช้ `getVercelBaseUrl()` ให้ QR Code ตรวจสอบเอกสาร, อีเมลรีเซ็ตรหัสผ่าน และลิงก์เปิดระบบ ปพ.5-ปพ.6 แยกตามโรงเรียนบน Desktop (.exe) ทำงานได้ถูกต้อง
+- **แยก Publish Target สำหรับ Installer โรงเรียนที่ 2 และซิงค์เวอร์ชัน (`electron-builder-school2.json`, `package.json`, `src/App.tsx`, `src/pages/Settings.tsx`)**:
+  - ปรับ `electron-builder-school2.json` ให้ชี้ `publish.owner` ไปยัง `wtkpl2office-sudo` ป้องกันการเขียนทับ `latest.yml` ของโรงเรียนหลัก และปรับเลขเวอร์ชันให้ตรงกันเป็น `1.4.1`
+
 ## [1.4.0] - 2026-11-30
 ### Added & Enhanced
 - **ระบบลาก-ย่อขยายตำแหน่งตราประทับบน PDF จริง (`src/components/PdfStampPlacer.tsx`, `src/lib/pdfService.ts`, `src/pages/IncomingDocs.tsx`)**:

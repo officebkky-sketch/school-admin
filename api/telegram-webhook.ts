@@ -9,6 +9,12 @@ import {
   type DirectorStampData,
 } from '../src/lib/pdfService.js';
 import {
+  cleanupTempDocsPaths,
+  fetchWithTimeout,
+  resolveGasUrl,
+  uploadStampedPdfWithGasFallback,
+} from '../src/lib/gasUpload.js';
+import {
   fetchExecutiveRecipientProfiles,
   fetchExecutiveSettingsAndActingProfile,
   hasExecutiveAuthority,
@@ -60,7 +66,7 @@ async function sendTelegramMessage(botToken: string, chatId: number, text: strin
 async function sendTelegramMessageSingle(botToken: string, chatId: number, text: string, replyMarkup?: any, attempt = 1): Promise<any> {
   const url = `https://api.telegram.org/bot${botToken}/sendMessage`;
   try {
-    const resp = await fetch(url, {
+    const resp = await fetchWithTimeout(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -69,7 +75,7 @@ async function sendTelegramMessageSingle(botToken: string, chatId: number, text:
         parse_mode: 'HTML',
         reply_markup: replyMarkup
       }),
-    });
+    }, 10000);
 
     if (!resp.ok) {
       const err = await resp.json().catch(() => ({})) as any;
@@ -97,7 +103,7 @@ async function sendTelegramMessageSingle(botToken: string, chatId: number, text:
       if (err?.description && (err.description.includes('entities') || err.description.includes('HTML') || err.description.includes('bad request'))) {
         console.warn('[TELEGRAM FALLBACK] Sending plain text message because HTML parsing failed');
         const plainText = text.replace(/<\/?[^>]+(>|$)/g, ""); // ล้าง HTML Tags ออก
-        return fetch(url, {
+        return fetchWithTimeout(url, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -105,7 +111,7 @@ async function sendTelegramMessageSingle(botToken: string, chatId: number, text:
             text: plainText,
             reply_markup: replyMarkup
           }),
-        });
+        }, 10000);
       }
     }
     return resp;
@@ -153,14 +159,15 @@ function toDMYString(dateInput?: string | null): string {
 /** อัปโหลดไฟล์จาก Telegram (Photo/Document) ไปยัง Google Drive (และ Supabase Storage เป็นส่วนสำรอง) */
 async function uploadTelegramFileToSupabase(botToken: string, fileId: string, customExt?: string, supabase?: any, settings?: any): Promise<string> {
   try {
-    const resFile = await fetch(`https://api.telegram.org/bot${botToken}/getFile?file_id=${fileId}`);
+    const resFile = await fetchWithTimeout(`https://api.telegram.org/bot${botToken}/getFile?file_id=${fileId}`, {}, 10000);
+    if (!resFile.ok) return '';
     const dataFile = await resFile.json() as any;
     if (!dataFile?.ok || !dataFile?.result?.file_path) return '';
 
     const filePath = dataFile.result.file_path;
     const downloadUrl = `https://api.telegram.org/file/bot${botToken}/${filePath}`;
 
-    const fileRes = await fetch(downloadUrl);
+    const fileRes = await fetchWithTimeout(downloadUrl, {}, 15000);
     if (!fileRes.ok) return downloadUrl;
     const arrayBuffer = await fileRes.arrayBuffer();
     const buffer = Buffer.from(arrayBuffer);
@@ -169,24 +176,33 @@ async function uploadTelegramFileToSupabase(botToken: string, fileId: string, cu
     const filename = `รายงาน_Telegram_${Date.now()}_${Math.random().toString(36).substring(2, 6)}.${ext}`;
     const contentType = fileRes.headers.get('content-type') || (ext === 'pdf' ? 'application/pdf' : 'image/jpeg');
 
-    // 1. พยายามอัปโหลดไป Google Drive ผ่าน Google Apps Script (GAS) ก่อน
-    const gasUrl = settings?.gas_url || process.env.VITE_GAS_URL || 'https://script.google.com/macros/s/AKfycbzvITJ2HwYAB3tlDDbnjv52b97goxigd2KzNGSIu3jfnlNIpZyNB4hC2nCg_0lxek9E/exec';
+    // 1. พยายามอัปโหลดไป Google Drive ผ่าน Google Apps Script (GAS) ก่อน (จำกัดเวลา 15 วินาทีกัน Vercel Timeout)
+    const gasUrl = resolveGasUrl(settings?.gas_url);
     if (gasUrl) {
       try {
-        const gasRes = await fetch(gasUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            folder: 'reports',
-            filename: filename,
-            mimeType: contentType,
-            base64: buffer.toString('base64'),
-            year: new Date().getFullYear() + 543
-          })
-        });
-        const gasResult = await gasRes.json() as any;
-        if (gasResult?.status === 'success' && gasResult?.url) {
-          return gasResult.url;
+        const gasRes = await fetchWithTimeout(
+          gasUrl,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              folder: 'reports',
+              filename: filename,
+              mimeType: contentType,
+              base64: buffer.toString('base64'),
+              year: new Date().getFullYear() + 543
+            })
+          },
+          15000
+        );
+        if (gasRes.ok) {
+          const gasResult = await gasRes.json() as any;
+          if (gasResult?.status === 'success' && gasResult?.url) {
+            return gasResult.url;
+          }
+          console.warn('[TELEGRAM GAS UPLOAD NON-SUCCESS]', gasResult?.message);
+        } else {
+          console.warn('[TELEGRAM GAS UPLOAD HTTP]', gasRes.status);
         }
       } catch (gasErr) {
         console.warn('[TELEGRAM GAS UPLOAD FALLBACK]', gasErr);
@@ -971,7 +987,7 @@ async function loadServerThaiFontBytes(): Promise<ArrayBuffer> {
   const remoteFontUrl = process.env.VERCEL_URL
     ? `https://${process.env.VERCEL_URL}/fonts/THSarabunNew.ttf`
     : 'https://cdn.jsdelivr.net/gh/lazywasabi/thai-web-fonts@master/fonts/THSarabunNew/THSarabunNew.ttf';
-  const res = await fetch(remoteFontUrl);
+  const res = await fetchWithTimeout(remoteFontUrl, {}, 8000);
   if (!res.ok) throw new Error(`Failed to fetch remote font from ${remoteFontUrl}: status ${res.status}`);
   return await res.arrayBuffer();
 }
@@ -1139,10 +1155,19 @@ async function executeDocAssignment(
       .from('incoming_docs')
       .select('*')
       .eq('id', docId)
-      .single();
+      .maybeSingle();
 
     if (!doc) {
       await sendTelegramMessage(botToken, chatId, '❌ ไม่พบข้อมูลหนังสือรับชิ้นนี้ในระบบค่ะ');
+      return;
+    }
+
+    if (doc.status && doc.status !== 'pending' && doc.status !== 'waiting_proposal') {
+      await sendTelegramMessage(
+        botToken,
+        chatId,
+        `⚠️ หนังสือรับเรื่อง "${escapeHtml(doc.subject)}" ได้รับการเกษียณสั่งการไปเรียบร้อยแล้วค่ะ`
+      );
       return;
     }
 
@@ -1150,7 +1175,7 @@ async function executeDocAssignment(
       .from('teachers')
       .select('*')
       .eq('id', teacherId)
-      .single();
+      .maybeSingle();
 
     if (!teacher) {
       await sendTelegramMessage(botToken, chatId, '❌ ไม่พบข้อมูลคุณครูในระบบค่ะ');
@@ -1167,9 +1192,11 @@ async function executeDocAssignment(
     });
 
     let finalFileUrl = doc.file_url;
+    let cleanupPaths: string[] = [];
+    let tempStampedPath: string | null = null;
     if (doc.file_url && doc.file_url.includes('supabase.co') && doc.file_url.toLowerCase().includes('.pdf')) {
       try {
-        const fileRes = await fetch(doc.file_url);
+        const fileRes = await fetchWithTimeout(doc.file_url, {}, 15000);
         if (fileRes.ok) {
           const pdfBuffer = await fileRes.arrayBuffer();
           const bkkDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Bangkok' }).format(new Date());
@@ -1182,61 +1209,63 @@ async function executeDocAssignment(
             signatureUrl: resolvedSigner.signatureUrl,
           });
 
-          const pathSegments = doc.file_url.split('/');
-          const fileName = pathSegments[pathSegments.length - 1].split('?')[0];
-
-          await supabase.storage.from('temp_docs').upload(fileName, stampedBytes, { contentType: 'application/pdf', upsert: true });
-
-          const { data: publicData } = supabase.storage.from('temp_docs').getPublicUrl(fileName);
-          if (publicData?.publicUrl) finalFileUrl = `${publicData.publicUrl}?t=${Date.now()}`;
-
-          const gasUrl = process.env.VITE_GAS_URL || 'https://script.google.com/macros/s/AKfycbzvITJ2HwYAB3tlDDbnjv52b97goxigd2KzNGSIu3jfnlNIpZyNB4hC2nCg_0lxek9E/exec';
-          const base64 = Buffer.from(stampedBytes).toString('base64');
-          const sanitizedSubject = (doc.subject || '').replace(/[\/\\?%*:|"<>]/g, '-').slice(0, 50);
-          const finalFileName = `${doc.doc_number || 'doc'}_เรื่อง_${sanitizedSubject || 'untitled'}.pdf`;
-
-          try {
-            const driveRes = await fetch(gasUrl, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ 
-                folder: 'incoming', 
-                filename: finalFileName, 
-                mimeType: 'application/pdf', 
-                base64: base64,
-                year: doc.doc_year || (new Date().getFullYear() + 543)
-              })
-            });
-
-            if (driveRes.ok) {
-              const driveResult = await driveRes.json() as any;
-              if (driveResult.status === 'success' && driveResult.url) {
-                finalFileUrl = driveResult.url;
-                try {
-                  await supabase.storage.from('temp_docs').remove([fileName]);
-                } catch (cleanupErr) {
-                  console.warn('[TELEGRAM WEBHOOK] Failed to clean up temp Supabase file:', cleanupErr);
-                }
-              }
-            }
-          } catch (driveErr) {
-            console.error('[TELEGRAM WEBHOOK] GAS Drive upload failed:', driveErr);
-          }
+          const uploadResult = await uploadStampedPdfWithGasFallback({
+            supabase,
+            doc,
+            stampedBytes,
+            logTag: '[TELEGRAM WEBHOOK]',
+            gasTimeoutMs: 15000,
+          });
+          finalFileUrl = uploadResult.fileUrl;
+          cleanupPaths = uploadResult.cleanupPaths;
+          tempStampedPath = uploadResult.tempStampedPath;
         }
       } catch (pdfErr) {
         console.error('[TELEGRAM WEBHOOK] Server PDF Stamping failed:', pdfErr);
       }
     }
 
-    await supabase.from('incoming_docs').update({ status: 'assigned', file_url: finalFileUrl }).eq('id', docId);
+    // Atomic Claim: ป้องกันการกดซ้ำหรือ Webhook Retry ชนกันระหว่างประทับตรา (รองรับหนังสือเวอร์ชันเก่าที่ status เป็น null)
+    const { data: claimedDocs, error: claimErr } = await supabase
+      .from('incoming_docs')
+      .update({ status: 'assigned', file_url: finalFileUrl })
+      .eq('id', docId)
+      .or('status.in.(pending,waiting_proposal),status.is.null')
+      .select('id');
+
+    if (claimErr) throw claimErr;
+    if (!claimedDocs || claimedDocs.length === 0) {
+      if (tempStampedPath) {
+        await cleanupTempDocsPaths(supabase, [tempStampedPath], '[TELEGRAM WEBHOOK]');
+      }
+      await sendTelegramMessage(
+        botToken,
+        chatId,
+        `⚠️ หนังสือรับเรื่อง "${escapeHtml(doc.subject)}" ถูกเกษียณสั่งการไปก่อนหน้านี้แล้วค่ะ`
+      );
+      return;
+    }
 
     const { data: insertedAssigns, error: assignErr } = await supabase
       .from('doc_assignments')
       .insert([{ doc_id: docId, assignee_id: teacherId, instruction: instruction, status: 'pending' }])
       .select();
 
-    if (assignErr) throw assignErr;
+    if (assignErr) {
+      // คืนสถานะกลับหากบันทึก doc_assignments ไม่สำเร็จ เพื่อกันค้างสถานะ assigned โดยไม่มีผู้รับงาน
+      await supabase
+        .from('incoming_docs')
+        .update({ status: doc.status || 'pending', file_url: doc.file_url })
+        .eq('id', docId);
+      if (tempStampedPath) {
+        await cleanupTempDocsPaths(supabase, [tempStampedPath], '[TELEGRAM WEBHOOK]');
+      }
+      throw assignErr;
+    }
     const assignment = insertedAssigns?.[0];
+
+    // ลบไฟล์ชั่วคราวใน Supabase Storage หลังยืนยันการอัปเดตฐานข้อมูลสำเร็จแล้วเท่านั้น
+    await cleanupTempDocsPaths(supabase, cleanupPaths, '[TELEGRAM WEBHOOK]');
 
     // Fix Bug#1: ใช้ telegram_chat_id จาก profile แทน profile.id (UUID) เพื่อล้าง State ให้ถูก user
     const profileTgId = profile?.telegram_chat_id || profile?.id;
@@ -1266,19 +1295,31 @@ async function executeDocAssignment(
     }
 
     const personalMsg = `📌 <b>มีงานมอบหมายใหม่ถึงคุณ</b>\n\n• <b>เรื่อง</b>: ${escapeHtml(doc.subject)}\n• <b>เลขที่หนังสือ</b>: ${escapeHtml(doc.doc_number)}\n• <b>คำสั่งการ</b>: ${escapeHtml(instruction)}\n\n📄 <a href="${finalFileUrl}">เปิดดูต้นฉบับเอกสารสั่งการ</a>${attachLinksText}`;
-    const { data: teacherProfile } = await supabase.from('profiles').select('telegram_chat_id').eq('email', teacher.email).maybeSingle();
+    let teacherTelegramChatId = teacher.telegram_chat_id;
+    if (!teacherTelegramChatId && teacher.email && teacher.email.trim()) {
+      const { data: teacherProfile } = await supabase
+        .from('profiles')
+        .select('telegram_chat_id')
+        .ilike('email', teacher.email.trim())
+        .maybeSingle();
+      teacherTelegramChatId = teacherProfile?.telegram_chat_id;
+    }
 
     const docButtons: any[] = [];
-    if (finalFileUrl) {
+    if (finalFileUrl && /^https?:\/\//i.test(finalFileUrl)) {
       docButtons.push({ text: '📄 ดูเอกสารสั่งการ', url: finalFileUrl });
     }
     if (attachmentUrls.length > 0) {
       attachmentUrls.slice(0, 2).forEach((url, i) => {
-        docButtons.push({ text: `📎 แนบ ${i + 1}`, url });
+        if (/^https?:\/\//i.test(url)) {
+          docButtons.push({ text: `📎 แนบ ${i + 1}`, url });
+        }
       });
     }
 
-    if (teacherProfile?.telegram_chat_id) {
+    let dmDelivered = false;
+    const parsedTeacherChatId = teacherTelegramChatId ? parseInt(String(teacherTelegramChatId), 10) : NaN;
+    if (!isNaN(parsedTeacherChatId)) {
       const teacherReplyMarkup = {
         inline_keyboard: [
           ...(docButtons.length > 0 ? [docButtons] : []),
@@ -1291,8 +1332,15 @@ async function executeDocAssignment(
           ]
         ]
       };
-      await sendTelegramMessage(botToken, parseInt(teacherProfile.telegram_chat_id), personalMsg, teacherReplyMarkup);
-    } else {
+      const dmResp = await sendTelegramMessage(botToken, parsedTeacherChatId, personalMsg, teacherReplyMarkup);
+      if (dmResp && dmResp.ok) {
+        dmDelivered = true;
+      } else {
+        console.warn(`[TELEGRAM WEBHOOK] Failed to send direct assignment notice to teacher chat ${parsedTeacherChatId}, falling back to group ${chatId}`);
+      }
+    }
+
+    if (!dmDelivered) {
       const teacherReplyMarkup = {
         inline_keyboard: [
           ...(docButtons.length > 0 ? [docButtons] : []),
@@ -1304,7 +1352,8 @@ async function executeDocAssignment(
           ]
         ]
       };
-      const fallbackGroupMsg = `📢 <b>แจ้งมอบหมายงานใหม่</b>\n\n• <b>ถึงคุณครู</b>: ${escapeHtml(teacherName)}\n• <b>เรื่อง</b>: ${escapeHtml(doc.subject)}\n• <b>เลขที่หนังสือ</b>: ${escapeHtml(doc.doc_number)}\n• <b>คำสั่งการ</b>: ${escapeHtml(instruction)}\n\n📄 <a href="${finalFileUrl}">เปิดดูเอกสารสั่งการ</a>${attachLinksText}`;
+      const fallbackNote = !isNaN(parsedTeacherChatId) ? '\n⚠️ <i>(ส่งเข้าแชทส่วนตัวครูไม่สำเร็จ จึงแจ้งผ่านกลุ่มสำรองให้ค่ะ)</i>' : '';
+      const fallbackGroupMsg = `📢 <b>แจ้งมอบหมายงานใหม่</b>\n\n• <b>ถึงคุณครู</b>: ${escapeHtml(teacherName)}\n• <b>เรื่อง</b>: ${escapeHtml(doc.subject)}\n• <b>เลขที่หนังสือ</b>: ${escapeHtml(doc.doc_number)}\n• <b>คำสั่งการ</b>: ${escapeHtml(instruction)}\n\n📄 <a href="${finalFileUrl}">เปิดดูเอกสารสั่งการ</a>${attachLinksText}${fallbackNote}`;
       await sendTelegramMessage(botToken, chatId, fallbackGroupMsg, teacherReplyMarkup);
     }
 
@@ -1411,29 +1460,37 @@ function getSupabase() {
 /** ตอบรับ Callback Query เพื่อหยุดปุ่มหมุนค้าง และส่งข้อความ Alert ได้ */
 async function answerCallbackQuery(botToken: string, callbackQueryId: string, text?: string, showAlert: boolean = false) {
   const url = `https://api.telegram.org/bot${botToken}/answerCallbackQuery`;
-  await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      callback_query_id: callbackQueryId,
-      text: text,
-      show_alert: showAlert
-    }),
-  });
+  try {
+    await fetchWithTimeout(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        callback_query_id: callbackQueryId,
+        text: text,
+        show_alert: showAlert
+      }),
+    }, 8000);
+  } catch (err) {
+    console.warn('[TELEGRAM ANSWER CALLBACK ERROR]', err);
+  }
 }
 
 /** แก้ไขปุ่มของข้อความเดิมบน Telegram */
 async function editTelegramMessageMarkup(botToken: string, chatId: number, messageId: number, replyMarkup: any) {
   const url = `https://api.telegram.org/bot${botToken}/editMessageReplyMarkup`;
-  await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      chat_id: chatId,
-      message_id: messageId,
-      reply_markup: replyMarkup
-    }),
-  });
+  try {
+    await fetchWithTimeout(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chat_id: chatId,
+        message_id: messageId,
+        reply_markup: replyMarkup
+      }),
+    }, 8000);
+  } catch (err) {
+    console.warn('[TELEGRAM EDIT MARKUP ERROR]', err);
+  }
 }
 
 /** ดึงปุ่ม Markup ตามสถานะงานที่ส่งมอบ เพื่อป้องกันการกดรับทราบ/รายงานซ้ำ */
@@ -1920,14 +1977,37 @@ export default async function handler(req: any, res: any) {
           return res.status(200).json({ ok: true });
         }
 
+        const { data: doc } = await supabase
+          .from('incoming_docs')
+          .select('subject, status, action_deadline')
+          .eq('id', docId)
+          .maybeSingle();
+
+        if (!doc) {
+          await answerCallbackQuery(botToken, callbackQuery.id, '❌ ไม่พบข้อมูลหนังสือรับชิ้นนี้ในระบบค่ะ', true);
+          return res.status(200).json({ ok: true });
+        }
+
+        if (doc.status && doc.status !== 'pending' && doc.status !== 'waiting_proposal') {
+          await answerCallbackQuery(botToken, callbackQuery.id, '⚠️ หนังสือรับฉบับนี้ได้รับการเกษียณสั่งการไปเรียบร้อยแล้วค่ะ', true);
+          await editTelegramMessageMarkup(botToken, callbackChatId, callbackQuery.message.message_id, {
+            inline_keyboard: [[{ text: '🔒 เกษียณสั่งการแล้ว', callback_data: 'action=noop' }]]
+          });
+          return res.status(200).json({ ok: true });
+        }
+
         await answerCallbackQuery(botToken, callbackQuery.id);
 
-        const { data: doc } = await supabase.from('incoming_docs').select('action_deadline').eq('id', docId).single();
         let instructionText = 'มอบดำเนินการตามภารกิจ';
         if (doc?.action_deadline) {
           const dlStr = toDMYString(doc.action_deadline);
           instructionText = `มอบดำเนินการ (กำหนดส่งภายในวันที่ ${dlStr})`;
         }
+
+        // ล็อกปุ่มทันทีเพื่อป้องกันการกดซ้ำระหว่างประทับตราและส่งงาน
+        await editTelegramMessageMarkup(botToken, callbackChatId, callbackQuery.message.message_id, {
+          inline_keyboard: [[{ text: '⏳ กำลังประทับตราและส่งมอบงาน...', callback_data: 'action=noop' }]]
+        });
 
         await executeDocAssignment(docId, teacherId, instructionText, botToken, callbackChatId, profileLinked, supabase);
 
@@ -2038,6 +2118,9 @@ export default async function handler(req: any, res: any) {
           .select('*')
           .eq('user_id', `telegram:${userTelegramId}`)
           .eq('action', 'tg_assign_flow')
+          .gt('expires_at', new Date().toISOString())
+          .order('created_at', { ascending: false })
+          .limit(1)
           .maybeSingle();
 
         if (!activeState || !activeState.context?.doc_id) {
@@ -2085,6 +2168,9 @@ export default async function handler(req: any, res: any) {
           .select('*')
           .eq('user_id', `telegram:${userTelegramId}`)
           .eq('action', 'tg_assign_flow')
+          .gt('expires_at', new Date().toISOString())
+          .order('created_at', { ascending: false })
+          .limit(1)
           .maybeSingle();
 
         if (!activeState || !activeState.context?.doc_id || !activeState.context?.teacher_id) {
@@ -2111,9 +2197,18 @@ export default async function handler(req: any, res: any) {
           if (insCode === '2') instruction = 'ทราบ/ถือปฏิบัติ';
           else if (insCode === '3') instruction = 'ประสานงานต่อ';
 
+          // ล็อกปุ่มทันทีเพื่อป้องกันการกดซ้ำระหว่างประทับตราและส่งงาน
+          await editTelegramMessageMarkup(botToken, callbackChatId, callbackQuery.message.message_id, {
+            inline_keyboard: [[{ text: '⏳ กำลังประทับตราและส่งมอบงาน...', callback_data: 'action=noop' }]]
+          });
+
           // ลบ State ออกก่อนรันงานหลัก
           await supabase.from('line_action_states').delete().eq('id', activeState.id);
           await executeDocAssignment(docId, teacherId, instruction, botToken, callbackChatId, profileLinked, supabase);
+
+          await editTelegramMessageMarkup(botToken, callbackChatId, callbackQuery.message.message_id, {
+            inline_keyboard: [[{ text: '🔒 ดำเนินการมอบหมายงานเรียบร้อยแล้ว', callback_data: 'action=noop' }]]
+          });
         }
       } else if (action === 'bc_grp') {
         await answerCallbackQuery(botToken, callbackQuery.id);
@@ -3096,10 +3191,10 @@ export default async function handler(req: any, res: any) {
         let newFileUrl = '';
         if (message.photo && Array.isArray(message.photo) && message.photo.length > 0) {
           const largestPhoto = message.photo[message.photo.length - 1];
-          newFileUrl = await uploadTelegramFileToSupabase(botToken, largestPhoto.file_id, 'jpg', supabase);
+          newFileUrl = await uploadTelegramFileToSupabase(botToken, largestPhoto.file_id, 'jpg', supabase, settings);
         } else if (message.document) {
           const fileExt = message.document.file_name?.split('.').pop() || 'file';
-          newFileUrl = await uploadTelegramFileToSupabase(botToken, message.document.file_id, fileExt, supabase);
+          newFileUrl = await uploadTelegramFileToSupabase(botToken, message.document.file_id, fileExt, supabase, settings);
         }
 
         if (newFileUrl) {

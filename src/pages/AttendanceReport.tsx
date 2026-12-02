@@ -149,8 +149,12 @@ export default function AttendanceReport() {
     const subTitle = viewMode === 'daily' ? `ข้อมูล ณ วันที่ ${toThaiDate(selectedDate)}` :
                     viewMode === 'monthly' ? `ประจำเดือน ${toThaiMonth(selectedMonth)}` : '';
 
-    const origin = window.location.origin;
-    const logoSrc = settings?.school_logo_url || `${origin}${import.meta.env.VITE_SCHOOL_LOGO_PATH || '/logo.png'}`;
+    const logoPath = import.meta.env.VITE_SCHOOL_LOGO_PATH || '/logo.png';
+    const fallbackLogoSrc =
+      typeof window !== 'undefined' && window.location.protocol === 'file:'
+        ? new URL(logoPath.replace(/^\//, './'), window.location.href).href
+        : `${window.location.origin}${logoPath}`;
+    const logoSrc = settings?.school_logo_url || fallbackLogoSrc;
 
     const html = `
       <html>

@@ -4,6 +4,7 @@ import { uploadToSupabase, uploadFileToDrive, deleteFromSupabase } from '../lib/
 import SignatureStudioModal from '../components/SignatureStudioModal';
 import { getDefaultPositionForMode, normalizeDirectorMode } from '../lib/directorIdentity';
 import type { DirectorPositionMode } from '../lib/directorIdentity';
+import { getVercelBaseUrl, isValidPublicHttpUrl } from '../lib/telegramNotify';
 import { 
   Save, 
   Loader2, 
@@ -477,19 +478,19 @@ CREATE TABLE IF NOT EXISTS orders (
         try {
           const activeProfile = getActiveSchoolProfile();
           const schoolId = activeProfile?.id || 'school_default';
-          const isWebUrl = typeof window !== 'undefined' && 
-                            window.location && 
-                            window.location.origin && 
-                            window.location.protocol.startsWith('http') &&
-                            !window.location.origin.includes('localhost') && 
-                            !window.location.origin.includes('127.0.0.1');
+          const isWebUrl =
+            typeof window !== 'undefined' &&
+            window.location &&
+            window.location.origin &&
+            window.location.protocol.startsWith('http') &&
+            isValidPublicHttpUrl(window.location.origin);
 
-          let vercelBaseUrl = isWebUrl ? window.location.origin : (activeProfile?.vercelUrl || window.location.origin);
-          
-          if (vercelBaseUrl && !vercelBaseUrl.includes('localhost') && !vercelBaseUrl.includes('127.0.0.1')) {
-            if (!vercelBaseUrl.startsWith('http://') && !vercelBaseUrl.startsWith('https://')) {
-              vercelBaseUrl = `https://${vercelBaseUrl}`;
-            }
+          let vercelBaseUrl = isWebUrl ? window.location.origin : (activeProfile?.vercelUrl || '');
+          if (!isValidPublicHttpUrl(vercelBaseUrl)) {
+            vercelBaseUrl = getVercelBaseUrl();
+          }
+
+          if (isValidPublicHttpUrl(vercelBaseUrl) && vercelBaseUrl.startsWith('https://')) {
             if (vercelBaseUrl.endsWith('/')) {
               vercelBaseUrl = vercelBaseUrl.slice(0, -1);
             }
@@ -1406,7 +1407,7 @@ CREATE TABLE IF NOT EXISTS orders (
             <div className="flex items-center gap-2">
               <span className="text-xs font-bold text-slate-400 uppercase tracking-widest">เวอร์ชันปัจจุบัน:</span>
               <span className="px-4 py-1.5 bg-blue-100 text-blue-700 font-black rounded-full text-xs">
-                {import.meta.env.VITE_APP_VERSION || '1.2.1'}
+                {import.meta.env.VITE_APP_VERSION || '1.4.1'}
               </span>
             </div>
           </div>
@@ -1416,6 +1417,44 @@ CREATE TABLE IF NOT EXISTS orders (
             <div className="space-y-3 pl-4">
               <div className="relative pl-6 border-l border-slate-200 pb-2">
                 <div className="absolute -left-[5px] top-1.5 w-2 h-2 rounded-full bg-brand-primary animate-pulse"></div>
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-bold text-slate-800">v1.4.1 (Acting Director & Desktop Release Readiness)</span>
+                  <span className="text-[9px] font-bold text-slate-400 uppercase tracking-widest">(2 ธ.ค. 2569)</span>
+                </div>
+                <ul className="list-disc list-inside text-xs text-slate-500 mt-1 space-y-1">
+                  <li><strong>ระบบผู้มีอำนาจลงนามรักษาการในตำแหน่งผู้อำนวยการ (Acting Director Support)</strong>: รองรับทั้งกรณีครูในโรงเรียนรักษาการ (เช่น <code>ครูโรงเรียน... / รักษาการในตำแหน่งผู้อำนวยการโรงเรียน...</code>) และกรณีผู้อำนวยการโรงเรียนอื่นมารักษาการแทน ตั้งค่าได้ทันทีจากหน้าตั้งค่าระบบและหน้าจัดการผู้ใช้งาน พร้อมแสดงตำแหน่งหลายบรรทัดบนเอกสารราชการและตราประทับ PDF อัตโนมัติ</li>
+                  <li><strong>ความปลอดภัยและ Parity ทุกช่องทาง (Telegram / LINE / OCR / Reminder)</strong>: ซิงค์สิทธิ์ <code>acting_director</code>, ลายเซ็นรักษาการ, การมอบหมายงานจาก AI OCR, และการแจ้งเตือนงานค้างยามเช้าให้รองรับทั้งโหมด ผอ.ตัวจริง และ รักษาการฯ พร้อมสคริปต์ SQL อัปเดต RLS Policy</li>
+                  <li><strong>แก้ปัญหา Telegram/LINE ค้างหลังสแตมป์แล้วไม่เปลี่ยนสถานะ/ไม่ส่งต่อ</strong>: เพิ่ม Timeout ป้องกัน Google Drive (GAS) ค้าง (`15s`), แยกไฟล์ <code>dir_stamped_...</code> ป้องกันตราซ้อนทับ, ล็อกปุ่ม + Atomic Claim กันกดซ้ำ, คืนสถานะอัตโนมัติหากบันทึกมอบหมายพลาด, และแจ้งกลุ่มสำรองหากส่งแชทส่วนตัวครูไม่สำเร็จ</li>
+                  <li><strong>แก้บั๊กสำคัญสำหรับแอป Desktop (Electron Multi-School Fixes)</strong>: ป้องกันการบันทึก <code>file://</code> ทับค่า Vercel URL จนทำให้ Webhook Telegram, ลิงก์รีเซ็ตรหัสผ่าน, QR Code หนังสือรับรอง/คำสั่ง, และทางลัดระบบ ปพ.5-ปพ.6 เสียหายเมื่อเปิดจากแอป Windows (.exe) พร้อมแยก Target GitHub Release ของโรงเรียนที่ 2 ไม่ให้ทับ <code>latest.yml</code></li>
+                </ul>
+              </div>
+
+              <div className="relative pl-6 border-l border-slate-200 pb-2">
+                <div className="absolute -left-[5px] top-1.5 w-2 h-2 rounded-full bg-slate-300"></div>
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-bold text-slate-800">v1.4.0 (PDF Interactive Stamp & Signature Studio)</span>
+                  <span className="text-[9px] font-bold text-slate-400 uppercase tracking-widest">(30 พ.ย. 2569)</span>
+                </div>
+                <ul className="list-disc list-inside text-xs text-slate-500 mt-1 space-y-1">
+                  <li><strong>ระบบลาก-ย่อขยายตำแหน่งตราประทับบน PDF จริง</strong>: วางตำแหน่งเลขรับ, ข้อความเกษียณเสนอ และคำสั่ง/ลายเซ็น ผอ. บน PDF หลายหน้าหรือหน้าที่ถูกหมุนได้อย่างแม่นยำ</li>
+                  <li><strong>สตูดิโอลายเซ็นดิจิทัล &amp; คลังคำเกษียณคลิกเดียว</strong>: วาดหรือถ่ายภาพลายเซ็นตัดพื้นหลังอัตโนมัติ (สูงสุด 10 แบบ) พร้อมแถบแจ้งเตือน Badge งานค้างบนแถบเมนูและซิงค์การประทับตราระหว่างเว็บกับ Telegram/LINE</li>
+                </ul>
+              </div>
+
+              <div className="relative pl-6 border-l border-slate-200 pb-2">
+                <div className="absolute -left-[5px] top-1.5 w-2 h-2 rounded-full bg-slate-300"></div>
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-bold text-slate-800">v1.3.0 - v1.3.2 (RAG Knowledge Base &amp; Serverless Crons)</span>
+                  <span className="text-[9px] font-bold text-slate-400 uppercase tracking-widest">(19-21 ส.ค. 2569)</span>
+                </div>
+                <ul className="list-disc list-inside text-xs text-slate-500 mt-1 space-y-1">
+                  <li><strong>คลังความรู้ระเบียบราชการ RAG &amp; ระบบตรวจบันทึกข้อความ</strong>: เพิ่มหน้าค้นหาระเบียบปฏิบัติงานด้วย Gemini AI, การ์ดตรวจความถูกต้องบันทึกข้อความ, และปฏิทินวันหยุดราชการไทย</li>
+                  <li><strong>ปรับปรุง Cron แจ้งเตือนและ Dual-Runtime API</strong>: รองรับทั้งกลุ่มเสนอหนังสือ + แชทส่วนตัว ผอ. และเสถียรภาพ Vercel Serverless Crons</li>
+                </ul>
+              </div>
+
+              <div className="relative pl-6 border-l border-slate-200 pb-2">
+                <div className="absolute -left-[5px] top-1.5 w-2 h-2 rounded-full bg-slate-300"></div>
                 <div className="flex items-center gap-2">
                   <span className="text-xs font-bold text-slate-800">v1.2.1 (Smart Assignment & AI Draft Fix)</span>
                   <span className="text-[9px] font-bold text-slate-400 uppercase tracking-widest">(28 ก.ย. 2569)</span>

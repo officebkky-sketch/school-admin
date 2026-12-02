@@ -12,33 +12,47 @@ export function escapeHtml(str: any): string {
     .replace(/>/g, '&gt;');
 }
 
+export function isValidPublicHttpUrl(url?: string | null): boolean {
+  if (!url || typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  if (!trimmed || trimmed === 'null' || trimmed.includes('file:')) return false;
+  if (!/^https?:\/\//i.test(trimmed)) return false;
+  if (trimmed.includes('localhost') || trimmed.includes('127.0.0.1')) return false;
+  return true;
+}
+
+export function normalizePublicHttpUrl(url?: string | null): string {
+  if (!url || typeof url !== 'string') return '';
+  let trimmed = url.trim();
+  if (!trimmed || trimmed === 'null' || trimmed.includes('file:')) return '';
+  if (!/^https?:\/\//i.test(trimmed)) {
+    trimmed = `https://${trimmed}`;
+  }
+  if (!isValidPublicHttpUrl(trimmed)) return '';
+  return trimmed.endsWith('/') ? trimmed.slice(0, -1) : trimmed;
+}
+
 export function getVercelBaseUrl(): string {
-  let vercelBaseUrl = '';
-  const isWebUrl = typeof window !== 'undefined' && 
-                    window.location && 
-                    window.location.origin && 
-                    window.location.protocol.startsWith('http') &&
-                    !window.location.origin.includes('localhost') && 
-                    !window.location.origin.includes('127.0.0.1');
+  const isWebUrl =
+    typeof window !== 'undefined' &&
+    window.location &&
+    window.location.origin &&
+    window.location.protocol.startsWith('http') &&
+    isValidPublicHttpUrl(window.location.origin);
 
-  if (isWebUrl) {
-    vercelBaseUrl = window.location.origin;
-  } else {
-    const profile = getActiveSchoolProfile();
-    vercelBaseUrl = profile?.vercelUrl || 'https://school-admin-psi.vercel.app';
-  }
+  const profile = getActiveSchoolProfile();
+  const candidates = [
+    isWebUrl ? normalizePublicHttpUrl(window.location.origin) : '',
+    normalizePublicHttpUrl(profile?.vercelUrl),
+    normalizePublicHttpUrl(import.meta.env.VITE_VERCEL_URL)
+  ].filter(Boolean);
 
-  if (!vercelBaseUrl || vercelBaseUrl.includes('localhost') || vercelBaseUrl.includes('127.0.0.1')) {
-    vercelBaseUrl = 'https://school-admin-psi.vercel.app';
-  }
+  const isSchool2 =
+    profile?.id === 'school_2' ||
+    profile?.name?.includes('วัดท่าควาย') ||
+    (import.meta.env.VITE_SCHOOL_NAME || '').includes('วัดท่าควาย');
 
-  if (vercelBaseUrl && !vercelBaseUrl.startsWith('http://') && !vercelBaseUrl.startsWith('https://')) {
-    vercelBaseUrl = `https://${vercelBaseUrl}`;
-  }
-  if (vercelBaseUrl.endsWith('/')) {
-    vercelBaseUrl = vercelBaseUrl.slice(0, -1);
-  }
-  return vercelBaseUrl;
+  return candidates[0] || (isSchool2 ? 'https://school-admin-lime.vercel.app' : 'https://school-admin-psi.vercel.app');
 }
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));

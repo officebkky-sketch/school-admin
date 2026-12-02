@@ -57,13 +57,24 @@ export function checkAndCreateDefaultProfile() {
                       envKey !== 'your-anon-key' &&
                       envKey !== 'YOUR_SECOND_SCHOOL_SUPABASE_ANON_KEY';
 
+    const isWebHttp =
+      typeof window !== 'undefined' &&
+      window.location &&
+      window.location.protocol.startsWith('http') &&
+      window.location.origin &&
+      window.location.origin !== 'null';
+    const fallbackVercelUrl =
+      import.meta.env.VITE_VERCEL_URL ||
+      (isWebHttp ? window.location.origin : '') ||
+      (envSchoolName.includes('วัดท่าควาย') ? 'https://school-admin-lime.vercel.app' : 'https://school-admin-psi.vercel.app');
+
     if (profiles.length === 0 && isRealEnv) {
       const defaultProfile: SchoolProfile = {
         id: 'school_default',
         name: envSchoolName,
         supabaseUrl: envUrl,
         supabaseAnonKey: envKey,
-        vercelUrl: import.meta.env.VITE_VERCEL_URL || window.location.origin,
+        vercelUrl: fallbackVercelUrl,
         gasUrl: import.meta.env.VITE_GAS_URL || ''
       };
       
@@ -72,6 +83,7 @@ export function checkAndCreateDefaultProfile() {
     } else if (profiles.length > 0 && isRealEnv) {
       let updated = false;
       profiles = profiles.map(p => {
+        const hasPoisonedVercelUrl = !p.vercelUrl || p.vercelUrl.includes('file:') || p.vercelUrl === 'null';
         if (p.id === 'school_default') {
           updated = true;
           return {
@@ -79,7 +91,15 @@ export function checkAndCreateDefaultProfile() {
             name: envSchoolName,
             supabaseUrl: envUrl,
             supabaseAnonKey: envKey,
+            vercelUrl: hasPoisonedVercelUrl ? fallbackVercelUrl : p.vercelUrl,
             gasUrl: import.meta.env.VITE_GAS_URL || p.gasUrl
+          };
+        }
+        if (hasPoisonedVercelUrl) {
+          updated = true;
+          return {
+            ...p,
+            vercelUrl: import.meta.env.VITE_VERCEL_URL || (p.name?.includes('วัดท่าควาย') ? 'https://school-admin-lime.vercel.app' : fallbackVercelUrl)
           };
         }
         return p;

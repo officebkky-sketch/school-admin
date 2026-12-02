@@ -215,8 +215,10 @@ function isPngSignatureBytes(bytes: ArrayBuffer): boolean {
 
 async function embedSignatureImage(pdfDoc: PDFDocument, signatureUrl?: string) {
   if (!signatureUrl) return null;
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timeoutId = controller ? setTimeout(() => controller.abort(), 8000) : null;
   try {
-    const sigRes = await fetch(signatureUrl);
+    const sigRes = await fetch(signatureUrl, controller ? { signal: controller.signal } : undefined);
     if (!sigRes.ok) return null;
     const sigBytes = await sigRes.arrayBuffer();
     const contentType = (sigRes.headers.get('content-type') || '').toLowerCase();
@@ -230,6 +232,8 @@ async function embedSignatureImage(pdfDoc: PDFDocument, signatureUrl?: string) {
   } catch (err) {
     console.warn('Signature image embed error:', err);
     return null;
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId);
   }
 }
 

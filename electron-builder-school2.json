@@ -4,7 +4,7 @@
   "publish": [
     {
       "provider": "github",
-      "owner": "officebkky-sketch",
+      "owner": "wtkpl2office-sudo",
       "repo": "school-admin"
     }
   ],
