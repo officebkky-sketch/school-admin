@@ -231,7 +231,7 @@ export default async function handler(req: Request | any, res?: any): Promise<Re
     // ✅ 3. ดึงตั้งค่า Telegram ของโรงเรียน (Rule C: 1 row per school)
     const { data: settings, error: settingsErr } = await supabase
       .from('settings')
-      .select('school_name, telegram_bot_token, telegram_group_id')
+      .select('*')
       .limit(1)
       .maybeSingle();
 
@@ -273,18 +273,28 @@ export default async function handler(req: Request | any, res?: any): Promise<Re
       return new Response(JSON.stringify(payload), { status: 200 });
     }
 
-    // ✅ 5. คิวรีหา ผอ.รร. / ผู้ดูแล จาก profiles (role = director หรือ admin ที่ผูก telegram_chat_id ไว้)
-    const { data: directorProfiles } = await supabase
+    // ✅ 5. คิวรีหา ผอ.รร. / ครูรักษาการฯ / ผู้ดูแล จาก profiles ที่ผูก telegram_chat_id ไว้
+    const { data: candidateProfiles } = await supabase
       .from('profiles')
-      .select('telegram_chat_id, display_name, role')
-      .or('role.eq.director,role.eq.admin')
+      .select('id, telegram_chat_id, display_name, role, status, extra_permissions')
+      .in('role', ['director', 'teacher', 'admin'])
       .not('telegram_chat_id', 'is', null);
+
+    const directorProfiles = (candidateProfiles || []).filter((p: any) => {
+      if (p.status && p.status !== 'active') return false;
+      if (p.role === 'director' || p.role === 'admin') return true;
+      if (p.extra_permissions?.acting_director === true) return true;
+      if (settings?.acting_director_profile_id && p.id === settings.acting_director_profile_id) return true;
+      return false;
+    });
 
     // ✅ 6. ประกอบข้อความแจ้งเตือน Executive Digest
     const thaiDateText = dateInfo.thaiDateStr;
+    const isActingMode = settings?.director_position_mode && settings.director_position_mode !== 'director';
+    const recipientSalutation = isActingMode ? 'เรียน ผู้รักษาการในตำแหน่ง ผอ.รร.' : 'เรียน ผอ.รร.';
     let msg = `🌅 <b>[สรุปประจำวัน 08:00 น.] หนังสือรอเกษียณสั่งการ</b>\n`;
     msg += `🏫 <b>${escapeHtml(settings.school_name || 'โรงเรียน')} (ประจำวันที่ ${thaiDateText})</b>\n\n`;
-    msg += `⚠️ <b>เรียน ผอ.รร. ขณะนี้มีหนังสือรับเข้าคงค้างรอเกษียณสั่งการทั้งหมด ${totalCount} ฉบับ:</b>\n\n`;
+    msg += `⚠️ <b>${recipientSalutation} ขณะนี้มีหนังสือรับเข้าคงค้างรอเกษียณสั่งการทั้งหมด ${totalCount} ฉบับ:</b>\n\n`;
 
     const inlineButtons: any[] = [];
 

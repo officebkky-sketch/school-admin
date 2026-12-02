@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import { supabase } from '../lib/supabase';
 import { useAuth } from '../contexts/AuthContext';
+import { hasExecutiveAuthority } from '../lib/directorIdentity';
 import { 
   Zap, 
   Droplets, 
@@ -54,7 +55,7 @@ export default function Utilities() {
     { meter_number: '', book_number: '', receipt_number: '', units_used: '', amount: '' }
   ]);
 
-  const isDirectorOrAdmin = profile?.role === 'director' || profile?.role === 'admin';
+  const isDirectorOrAdmin = hasExecutiveAuthority(profile);
 
   const fetchUtilities = async () => {
     setLoading(true);

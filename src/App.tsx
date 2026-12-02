@@ -1,6 +1,7 @@
 ﻿import { useState, useEffect } from 'react';
 import { useAuth } from './contexts/AuthContext';
 import { supabase, getSchoolProfiles, getActiveSchoolProfile } from './lib/supabase';
+import { hasExecutiveAuthority, isActingDirectorProfile } from './lib/directorIdentity';
 import Login from './pages/Login';
 import SchoolSetup from './pages/SchoolSetup';
 import IncomingDocs from './pages/IncomingDocs';
@@ -90,6 +91,7 @@ function App() {
   const [localGovName, setLocalGovName] = useState('');
   const [showPasswordReset, setShowPasswordReset] = useState(false);
   const [badges, setBadges] = useState({ incoming: 0, memos: 0, orders: 0, tasks: 0 });
+  const [actingSettings, setActingSettings] = useState<{ acting_director_profile_id?: string | null } | null>(null);
   
   // ตรวจจับ URL สำหรับผู้ปกครองเข้าดูผลการเรียนโดยตรง (?portal=grades หรือ ?tab=grades)
   const [showGradePortal, setShowGradePortal] = useState(() => {
@@ -207,10 +209,11 @@ function App() {
       }
 
       try {
-        const { data } = await supabase.from('settings').select('school_name, school_logo_url, local_gov_name').limit(1).maybeSingle();
+        const { data } = await supabase.from('settings').select('*').limit(1).maybeSingle();
         if (data?.school_name) setSchoolName(data.school_name);
         if (data?.school_logo_url) setSchoolLogo(data.school_logo_url);
         if (data?.local_gov_name) setLocalGovName(data.local_gov_name);
+        if (data) setActingSettings({ acting_director_profile_id: data.acting_director_profile_id || null });
       } catch (err) {
         console.error('Error fetching school name/logo:', err);
       }
@@ -220,7 +223,8 @@ function App() {
 
 
   const isAdmin = profile?.role === 'admin';
-  const isDirector = profile?.role === 'director' || isAdmin;
+  const isActingDir = isActingDirectorProfile(profile, actingSettings);
+  const isDirector = hasExecutiveAuthority(profile, actingSettings);
   const isTeacher = profile?.role === 'teacher';
   const isGuest = profile?.role === 'guest' || !profile?.role;
 
@@ -519,7 +523,7 @@ function App() {
               <p className="text-[10px] font-bold text-brand-primary uppercase mt-1">
                 {profile?.role === 'admin' && 'Administrator'}
                 {profile?.role === 'director' && 'Director (ผอ.)'}
-                {profile?.role === 'teacher' && 'Teacher (ครู)'}
+                {profile?.role === 'teacher' && (isActingDir ? 'Teacher (รักษาการ ผอ.)' : 'Teacher (ครู)')}
                 {profile?.role === 'guest' && 'Guest (รออนุมัติ)'}
                 {!profile?.role && 'User'}
               </p>

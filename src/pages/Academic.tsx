@@ -23,6 +23,7 @@ import Modal from '../components/Modal';
 import LessonPlansTab from '../components/LessonPlansTab';
 import HomeroomAssignmentTab from '../components/HomeroomAssignmentTab';
 import { useAuth } from '../contexts/AuthContext';
+import { hasExecutiveAuthority } from '../lib/directorIdentity';
 
 type Subject = {
   id: string;
@@ -38,7 +39,7 @@ type Subject = {
 export default function Academic() {
   const { profile } = useAuth();
   const isAdmin = profile?.role === 'admin';
-  const isDirector = profile?.role === 'director' || isAdmin;
+  const isDirector = hasExecutiveAuthority(profile);
   const isAcademic = profile?.extra_permissions?.access_academic || isDirector;
 
   const [activeSubTab, setActiveSubTab] = useState<'lesson_plans' | 'subjects' | 'assignments' | 'timetable'>('lesson_plans');

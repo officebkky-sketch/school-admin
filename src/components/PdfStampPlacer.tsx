@@ -510,7 +510,7 @@ export default function PdfStampPlacer({
                         )}
                         <div className="text-center text-[8px]">({directorPreview.signer})</div>
                         {directorPreview.position && (
-                          <div className="text-center text-[7px] truncate">{directorPreview.position}</div>
+                          <div className="text-center text-[7px] whitespace-pre-line leading-tight break-words">{directorPreview.position}</div>
                         )}
                       </div>
                     )}

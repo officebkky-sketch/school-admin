@@ -312,16 +312,26 @@ async function drawDirectorStampOnDoc(
   });
 
   if (directorData.position) {
-    cursorFromTop += lineStep;
-    const posPt = toPdfPoint(visLeft, cursorFromTop);
-    targetPage.drawText(directorData.position, {
-      x: posPt.x,
-      y: posPt.y,
-      size: fSize,
-      font: customFont,
-      color: stampColor,
-      ...rotateOpt,
-    });
+    const isMultiOrLong = directorData.position.includes('\n') || directorData.position.length > 34;
+    const posFontSize = isMultiOrLong ? Math.max(10.5, fSize - 1.5) : fSize;
+    const posLineStep = posFontSize + 2.5;
+    const rawSegments = directorData.position.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+    const wrappedPosLines: string[] = [];
+    for (const seg of rawSegments) {
+      wrappedPosLines.push(...wrapThaiText(seg, Math.max(110, boxW - 2), customFont, posFontSize));
+    }
+    for (const posLine of wrappedPosLines) {
+      cursorFromTop += posLineStep;
+      const posPt = toPdfPoint(visLeft, cursorFromTop);
+      targetPage.drawText(posLine, {
+        x: posPt.x,
+        y: posPt.y,
+        size: posFontSize,
+        font: customFont,
+        color: stampColor,
+        ...rotateOpt,
+      });
+    }
   }
 
   cursorFromTop += lineStep;

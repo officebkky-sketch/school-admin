@@ -7,6 +7,14 @@ import { sendLineNotification, sendInteractiveFlexMessage } from '../lib/lineNot
 import { sendTelegramNotification, escapeHtml } from '../lib/telegramNotify';
 import { generateAIDraft } from '../lib/aiService';
 import { formatDateDMY } from '../lib/dateUtils';
+import {
+  fetchExecutiveRecipientProfiles,
+  fetchExecutiveSettingsAndActingProfile,
+  formatPositionHtmlLines,
+  hasExecutiveAuthority,
+  resolveExecutiveSigner,
+} from '../lib/directorIdentity';
+import type { ExecutiveProfileLike } from '../lib/directorIdentity';
 import Modal from '../components/Modal';
 import { 
   Search, 
@@ -47,6 +55,7 @@ export default function Orders() {
   const [isSaving, setIsSaving] = useState(false);
   const [isDrafting, setIsDrafting] = useState(false);
   const [settings, setSettings] = useState<any>(null);
+  const [actingProfile, setActingProfile] = useState<ExecutiveProfileLike | null>(null);
 
   const [isAttachModalOpen, setIsAttachModalOpen] = useState(false);
   const [selectedDocForAttach, setSelectedDocForAttach] = useState<any>(null);
@@ -84,14 +93,16 @@ export default function Orders() {
   }
 
   async function fetchSettings() {
-    const { data } = await supabase.from('settings').select('*').limit(1).maybeSingle();
+    const { settings: data, actingProfile: actingProf } = await fetchExecutiveSettingsAndActingProfile(supabase);
+    if (actingProf) setActingProfile(actingProf);
     if (data) {
       setSettings(data);
+      const execSigner = resolveExecutiveSigner({ settings: data, actorProfile: profile, actingProfile: actingProf });
       setFormData(prev => ({
         ...prev,
         issuer: data.school_name || 'โรงเรียนบ้านควนโคกยา',
-        sign_name: data.director_name || '',
-        sign_position: `ผู้อำนวยการ${data.school_name || 'โรงเรียนบ้านควนโคกยา'}`
+        sign_name: execSigner.name,
+        sign_position: execSigner.position,
       }));
     }
   }
@@ -168,6 +179,12 @@ export default function Orders() {
     } catch (e) {}
 
     const data = { ...doc, ...extraData };
+    const defaultExecSigner = resolveExecutiveSigner({ settings, actingProfile });
+    const orderSignerName = data.approved_signer_name || data.sign_name || defaultExecSigner.name || settings?.director_name || '................................................';
+    const orderSignerPositionHtml = formatPositionHtmlLines(
+      data.approved_signer_position || data.sign_position || defaultExecSigner.position
+    );
+    const orderSignatureUrl = data.approved_signature_url || defaultExecSigner.signatureUrl || settings?.director_signature_url;
     const dateObj = new Date(data.order_date);
     const thaiMonths = ["มกราคม", "กุมภาพันธ์", "มีนาคม", "เมษายน", "พฤษภาคม", "มิถุนายน", "กรกฎาคม", "สิงหาคม", "กันยายน", "ตุลาคม", "พฤศจิกายน", "ธันวาคม"];
     const fullDate = `สั่ง ณ วันที่ ${toThaiNumerals(dateObj.getDate().toString())} เดือน ${thaiMonths[dateObj.getMonth()]} พ.ศ. ${toThaiNumerals((dateObj.getFullYear() + 543).toString())}`;
@@ -566,14 +583,14 @@ export default function Orders() {
 
             <div class="sig-block">
               <div class="sig-name-block" style="position: relative;">
-                ${(data.status === 'approved' && settings?.director_signature_url) ? `
+                ${(data.status === 'approved' && orderSignatureUrl) ? `
                   <div style="position: absolute; left: calc(50% + 0.5cm); transform: translateX(-50%); top: -0.9cm; width: 3.5cm; height: 1.2cm; z-index: 10; pointer-events: none;">
-                    <img src="${settings.director_signature_url}" style="width: 100%; height: 100%; object-fit: contain;" />
+                    <img src="${orderSignatureUrl}" style="width: 100%; height: 100%; object-fit: contain;" />
                   </div>
                 ` : ''}
                 (ลงชื่อ).......................................................<br/>
-                ( ${data.sign_name || settings?.director_name || '................................................'} )<br/>
-                ตำแหน่ง ${data.sign_position || `ผู้อำนวยการ${settings?.school_name || 'โรงเรียนบ้านควนโคกยา'}`}
+                ( ${orderSignerName} )<br/>
+                ตำแหน่ง ${orderSignerPositionHtml}
               </div>
             </div>
           </div>
@@ -730,12 +747,9 @@ export default function Orders() {
       if (error) throw new Error(`บันทึกข้อมูลไม่สำเร็จ: ${error.message}`);
       const insertedDoc = insertedDocs?.[0];
 
-      // ดึงไลน์ ผอ. เพื่อเสนอตรง
-      const { data: dirProfile } = await supabase
-        .from('profiles')
-        .select('line_user_id')
-        .eq('role', 'director')
-        .maybeSingle();
+      // ดึงไลน์ ผอ. / รักษาการ ผอ. เพื่อเสนอตรง
+      const execRecipients = await fetchExecutiveRecipientProfiles(supabase, settings);
+      const dirProfile = execRecipients.find(p => p.line_user_id);
 
       const lineMessage = `เรื่อง: ${formData.subject}\nผู้เสนอ: ${profile?.display_name || ''}`;
       const lineActions: any[] = [
@@ -799,12 +813,23 @@ export default function Orders() {
         year: 'numeric'
       });
 
+      const resolvedSigner = resolveExecutiveSigner({
+        settings,
+        actorProfile: profile,
+        actingProfile,
+      });
+
       const updatedExtraData = {
         ...extraData,
         director_decision: directorDecision,
         director_opinion: directorOpinion,
         approved_date: todayThai,
-        show_director_opinion: true
+        show_director_opinion: true,
+        approved_signer_name: resolvedSigner.name,
+        approved_signer_position: resolvedSigner.position,
+        approved_signature_url: resolvedSigner.signatureUrl || '',
+        sign_name: extraData.sign_name || resolvedSigner.name,
+        sign_position: extraData.sign_position || resolvedSigner.position,
       };
 
       // ออกเลขคำสั่งรันต่อเนื่องอัตโนมัติ (หากเป็นค่า 'รออนุมัติ')
@@ -1023,14 +1048,15 @@ ${groups.map(g => `<duty name="${g}">
   };
 
   function resetForm() {
+    const execSigner = resolveExecutiveSigner({ settings, actorProfile: profile, actingProfile });
     setFormData({ 
       order_number: getNextOrderNumber(), 
       subject: '', 
       issuer: settings?.school_name || 'โรงเรียน', 
       order_date: new Date().toISOString().split('T')[0], 
       content: '',
-      sign_name: settings?.director_name || '',
-      sign_position: `ผู้อำนวยการ${settings?.school_name || 'โรงเรียน'}`,
+      sign_name: execSigner.name,
+      sign_position: execSigner.position,
       committees: [{ teacher_id: '', role: 'ประธานกรรมการ', duty: '' }] as any[],
       legal_refs: [] as string[],
       show_director_opinion: false
@@ -1131,7 +1157,7 @@ ${groups.map(g => `<duty name="${g}">
                         </button>
                       )}
 
-                      {(profile?.role === 'director' || profile?.role === 'admin') && doc.status === 'pending' && (
+                      {hasExecutiveAuthority(profile, settings) && doc.status === 'pending' && (
                         <button onClick={() => { setSelectedOrderForApproval(doc); setDirectorDecision('อนุมัติ'); setDirectorOpinion(''); setIsApprovalModalOpen(true); }} className="p-2 text-green-500 hover:bg-green-50 rounded-lg transition-colors" title="พิจารณาอนุมัติ"><CheckCircle size={18} /></button>
                       )}
                       <button onClick={() => printOrder(doc)} className="p-2 text-brand-primary hover:bg-brand-primary/10 rounded-lg transition-colors" title="พิมพ์คำสั่ง"><Printer size={18} /></button>

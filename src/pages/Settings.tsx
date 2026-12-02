@@ -2,6 +2,8 @@
 import { supabase, getActiveSchoolProfile } from '../lib/supabase';
 import { uploadToSupabase, uploadFileToDrive, deleteFromSupabase } from '../lib/storage';
 import SignatureStudioModal from '../components/SignatureStudioModal';
+import { getDefaultPositionForMode, normalizeDirectorMode } from '../lib/directorIdentity';
+import type { DirectorPositionMode } from '../lib/directorIdentity';
 import { 
   Save, 
   Loader2, 
@@ -29,6 +31,9 @@ export default function Settings() {
     school_name: '',
     school_address: '',
     director_name: '',
+    director_position_mode: 'director' as DirectorPositionMode,
+    director_position_label: '',
+    acting_director_profile_id: '',
     current_academic_year: '2568',
     current_term: '1',
     school_logo_url: '',
@@ -63,6 +68,9 @@ export default function Settings() {
   const [sigPreviewUrl, setSigPreviewUrl] = useState<string | null>(null);
   const [isDirSigStudioOpen, setIsDirSigStudioOpen] = useState(false);
   const [showTelegramModal, setShowTelegramModal] = useState(false);
+  const [staffProfiles, setStaffProfiles] = useState<any[]>([]);
+  const [actingSourceType, setActingSourceType] = useState<'internal' | 'external'>('internal');
+  const [originSchoolName, setOriginSchoolName] = useState('');
 
   const [isMigrating, setIsMigrating] = useState(false);
   const [migrationStatus, setMigrationStatus] = useState('');
@@ -80,7 +88,22 @@ export default function Settings() {
 
   useEffect(() => {
     fetchSettings();
+    fetchStaffProfiles();
   }, []);
+
+  async function fetchStaffProfiles() {
+    try {
+      const { data } = await supabase
+        .from('profiles')
+        .select('id, display_name, email, role, signature_url, status, extra_permissions')
+        .in('role', ['teacher', 'director'])
+        .eq('status', 'active')
+        .order('display_name');
+      setStaffProfiles(data || []);
+    } catch (err) {
+      console.error('Error fetching staff profiles:', err);
+    }
+  }
 
   async function fetchSettings() {
     try {
@@ -94,8 +117,20 @@ export default function Settings() {
       if (error) throw error;
       if (data) {
         const [centralId, proposalId] = (data.telegram_group_id || '').split('|');
+        const labelStr = data.director_position_label || '';
+        const firstLine = labelStr.split(/\r?\n/)[0]?.trim() || '';
+        if (firstLine.startsWith('ผู้อำนวยการ')) {
+          setActingSourceType('external');
+          setOriginSchoolName(firstLine.replace(/^ผู้อำนวยการ/, '').trim());
+        } else {
+          setActingSourceType('internal');
+          setOriginSchoolName('');
+        }
         setSettings({
           ...data,
+          director_position_mode: normalizeDirectorMode(data.director_position_mode),
+          director_position_label: labelStr,
+          acting_director_profile_id: data.acting_director_profile_id || '',
           is_line_enabled: data.is_line_enabled ?? true,
           telegram_group_id_central: centralId || '',
           telegram_group_id_proposal: proposalId || '',
@@ -380,6 +415,7 @@ CREATE TABLE IF NOT EXISTS orders (
 
       const payload = { 
         ...settingsPayload, 
+        acting_director_profile_id: settingsPayload.acting_director_profile_id || null,
         school_logo_url: logoUrl, 
         director_signature_url: sigUrl,
         telegram_group_id: combinedTelegramGroupId
@@ -392,14 +428,48 @@ CREATE TABLE IF NOT EXISTS orders (
         : await supabase.from('settings').insert([payload]);
 
       // Fallback: หากตารางยังไม่มีคอลัมน์ใหม่ใน Supabase DB
-      if (error && (error.message.includes('school_doc_prefix') || error.message.includes('certificate_doc_prefix') || error.message.includes('start_certificate_seq'))) {
-        console.warn('Columns not found in DB table settings, attempting save without new certificate columns...');
-        const { school_doc_prefix, certificate_doc_prefix, start_certificate_seq, ...payloadWithoutPrefix } = payload as any;
-        const fallbackRes = existing ? await supabase.from('settings').update(payloadWithoutPrefix).eq('id', (existing as any).id) : await supabase.from('settings').insert([payloadWithoutPrefix]);
+      if (error && (
+        error.message.includes('school_doc_prefix') ||
+        error.message.includes('certificate_doc_prefix') ||
+        error.message.includes('start_certificate_seq') ||
+        error.message.includes('director_position_mode') ||
+        error.message.includes('director_position_label') ||
+        error.message.includes('acting_director_profile_id')
+      )) {
+        console.warn('New columns not found in DB table settings, attempting fallback save...');
+        const {
+          school_doc_prefix,
+          certificate_doc_prefix,
+          start_certificate_seq,
+          director_position_mode,
+          director_position_label,
+          acting_director_profile_id,
+          ...payloadFallback
+        } = payload as any;
+        const fallbackRes = existing
+          ? await supabase.from('settings').update(payloadFallback).eq('id', (existing as any).id)
+          : await supabase.from('settings').insert([payloadFallback]);
         error = fallbackRes.error;
       }
 
       if (error) throw error;
+
+      // ซิงค์สิทธิ์ acting_director ใน profiles.extra_permissions ให้ตรงกับโหมดรักษาการฯ
+      try {
+        const mode = normalizeDirectorMode(settings.director_position_mode);
+        const selectedActingId = mode !== 'director' ? (settings.acting_director_profile_id || '') : '';
+        for (const prof of staffProfiles) {
+          const currentPerms = (prof.extra_permissions && typeof prof.extra_permissions === 'object') ? prof.extra_permissions : {};
+          const shouldBeActing = Boolean(selectedActingId) && prof.id === selectedActingId;
+          if (Boolean(currentPerms.acting_director) !== shouldBeActing) {
+            const nextPerms = { ...currentPerms, acting_director: shouldBeActing };
+            await supabase.from('profiles').update({ extra_permissions: nextPerms }).eq('id', prof.id);
+          }
+        }
+        await fetchStaffProfiles();
+      } catch (syncErr) {
+        console.warn('Could not sync acting_director permissions:', syncErr);
+      }
 
       // จดทะเบียน Telegram Webhook อัตโนมัติ (หากกรอก Token ครบถ้วน)
       let telegramWebhookNotice = "";
@@ -518,7 +588,9 @@ CREATE TABLE IF NOT EXISTS orders (
             </div>
 
             <div className="space-y-1.5">
-              <label className="text-[10px] font-black text-slate-400 uppercase ml-1 tracking-widest text-brand-primary">ชื่อผู้อำนวยการ</label>
+              <label className="text-[10px] font-black text-slate-400 uppercase ml-1 tracking-widest text-brand-primary">
+                {settings.director_position_mode === 'director' ? 'ชื่อผู้อำนวยการ' : 'ชื่อผู้รักษาการในตำแหน่ง / ผู้มีอำนาจลงนาม'}
+              </label>
               <div className="relative">
                 <UserCircle className="absolute left-4 top-4 text-slate-300" size={20} />
                 <input 
@@ -529,6 +601,169 @@ CREATE TABLE IF NOT EXISTS orders (
                   placeholder="นาย/นาง/นางสาว..."
                 />
               </div>
+            </div>
+
+            <div className="col-span-full p-5 bg-purple-50/70 border border-purple-200 rounded-3xl space-y-4">
+              <div className="flex flex-col md:flex-row md:items-center justify-between gap-2">
+                <div>
+                  <h4 className="text-xs font-black text-purple-900 uppercase tracking-widest">
+                    สถานะผู้บริหารสถานศึกษา / ผู้รักษาการในตำแหน่งผู้อำนวยการ
+                  </h4>
+                  <p className="text-[11px] text-purple-700 font-medium mt-0.5">
+                    รองรับทั้งครูภายในโรงเรียน และผู้อำนวยการโรงเรียนอื่นที่ได้รับแต่งตั้งมารักษาการแทน เพื่อให้เกษียณสั่งการและลงนามแทนได้ถูกต้องตามระเบียบ
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div className="space-y-1.5">
+                  <label className="text-[10px] font-black text-purple-800 uppercase ml-1">โหมดตำแหน่งผู้ลงนาม</label>
+                  <select
+                    className="w-full p-3.5 bg-white border border-purple-200 rounded-2xl font-bold text-slate-700 text-sm outline-hidden focus:ring-2 focus:ring-purple-300"
+                    value={settings.director_position_mode || 'director'}
+                    onChange={e => {
+                      const nextMode = normalizeDirectorMode(e.target.value);
+                      const originArg = actingSourceType === 'external' ? originSchoolName : '';
+                      setSettings(prev => ({
+                        ...prev,
+                        director_position_mode: nextMode,
+                        director_position_label: getDefaultPositionForMode(nextMode, prev.school_name, originArg),
+                        acting_director_profile_id: nextMode === 'director' ? '' : prev.acting_director_profile_id,
+                      }));
+                    }}
+                  >
+                    <option value="director">ผู้อำนวยการสถานศึกษา (ปกติ)</option>
+                    <option value="acting_vacant">รักษาการในตำแหน่งผู้อำนวยการ (กรณี ผอ. ย้าย / ตำแหน่งว่าง)</option>
+                    <option value="acting_delegate">รักษาราชการแทนผู้อำนวยการ (กรณี ผอ. ไม่อยู่ชั่วคราว)</option>
+                  </select>
+                </div>
+
+                {settings.director_position_mode !== 'director' && (
+                  <div className="space-y-1.5">
+                    <label className="text-[10px] font-black text-purple-800 uppercase ml-1">เลือกบัญชีผู้รักษาการฯ (สำหรับรับแจ้งเตือน & เกษียณ)</label>
+                    <select
+                      className="w-full p-3.5 bg-white border border-purple-200 rounded-2xl font-bold text-slate-700 text-sm outline-hidden focus:ring-2 focus:ring-purple-300"
+                      value={settings.acting_director_profile_id || ''}
+                      onChange={e => {
+                        const chosenId = e.target.value;
+                        const chosenProf = staffProfiles.find(p => p.id === chosenId);
+                        if (chosenId && chosenProf) {
+                          const nextSig = chosenProf.signature_url || '';
+                          setSettings(prev => ({
+                            ...prev,
+                            acting_director_profile_id: chosenId,
+                            director_name: chosenProf.display_name || prev.director_name,
+                            director_signature_url: nextSig,
+                          }));
+                          setSigPreviewUrl(nextSig || null);
+                          setSelectedSignature(null);
+                        } else {
+                          setSettings(prev => ({
+                            ...prev,
+                            acting_director_profile_id: chosenId,
+                          }));
+                        }
+                      }}
+                    >
+                      <option value="">-- เลือกบัญชีผู้รักษาการฯ (ถ้ามีในระบบ) --</option>
+                      {staffProfiles.map(p => (
+                        <option key={p.id} value={p.id}>
+                          {p.display_name || p.email} ({p.role}){p.signature_url ? ' ✓ มีลายเซ็นแล้ว' : ''}
+                        </option>
+                      ))}
+                    </select>
+                    <p className="text-[10px] text-purple-700 font-medium ml-1">
+                      * ถ้าผู้รักษาการฯ อัปโหลดลายเซ็นใน "ข้อมูลส่วนตัว" แล้วระบบจะดึงให้อัตโนมัติ หรือแอดมินอัปโหลดแทนในช่อง "ลายเซ็นดิจิทัลผู้อำนวยการ" ด้านล่างได้
+                    </p>
+                  </div>
+                )}
+              </div>
+
+              {settings.director_position_mode !== 'director' && (
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[10px] font-black text-purple-800 uppercase mr-1">ที่มาของผู้รักษาการฯ:</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActingSourceType('internal');
+                        setOriginSchoolName('');
+                        setSettings(prev => ({
+                          ...prev,
+                          director_position_label: getDefaultPositionForMode(prev.director_position_mode, prev.school_name, ''),
+                        }));
+                      }}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-all ${
+                        actingSourceType === 'internal'
+                          ? 'bg-purple-700 text-white border-purple-700 shadow-xs'
+                          : 'bg-white text-purple-700 border-purple-200 hover:bg-purple-100'
+                      }`}
+                    >
+                      ครูภายในโรงเรียน
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActingSourceType('external');
+                        setSettings(prev => ({
+                          ...prev,
+                          director_position_label: getDefaultPositionForMode(
+                            prev.director_position_mode,
+                            prev.school_name,
+                            originSchoolName || 'โรงเรียนต้นสังกัด'
+                          ),
+                        }));
+                      }}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-all ${
+                        actingSourceType === 'external'
+                          ? 'bg-purple-700 text-white border-purple-700 shadow-xs'
+                          : 'bg-white text-purple-700 border-purple-200 hover:bg-purple-100'
+                      }`}
+                    >
+                      ผอ.โรงเรียนอื่นมารักษาการฯ
+                    </button>
+                  </div>
+
+                  {actingSourceType === 'external' && (
+                    <div className="space-y-1.5">
+                      <label className="text-[10px] font-black text-purple-800 uppercase ml-1">
+                        โรงเรียนต้นสังกัดของ ผอ. ที่มารักษาการฯ
+                      </label>
+                      <input
+                        type="text"
+                        className="w-full p-3 bg-white border border-purple-200 rounded-2xl font-bold text-slate-700 text-sm outline-hidden focus:ring-2 focus:ring-purple-300"
+                        value={originSchoolName}
+                        onChange={e => {
+                          const val = e.target.value;
+                          setOriginSchoolName(val);
+                          setSettings(prev => ({
+                            ...prev,
+                            director_position_label: getDefaultPositionForMode(
+                              prev.director_position_mode,
+                              prev.school_name,
+                              val || 'โรงเรียนต้นสังกัด'
+                            ),
+                          }));
+                        }}
+                        placeholder="เช่น โรงเรียนบ้านควนโคกยา"
+                      />
+                    </div>
+                  )}
+
+                  <div className="space-y-1.5">
+                    <label className="text-[10px] font-black text-purple-800 uppercase ml-1">
+                      ข้อความตำแหน่งที่จะพิมพ์ใต้ลายเซ็น (ขึ้นบรรทัดใหม่ได้ แก้ไขได้อิสระ)
+                    </label>
+                    <textarea
+                      rows={2}
+                      className="w-full p-3.5 bg-white border border-purple-200 rounded-2xl font-bold text-slate-700 text-sm outline-hidden focus:ring-2 focus:ring-purple-300"
+                      value={settings.director_position_label}
+                      onChange={e => setSettings({ ...settings, director_position_label: e.target.value })}
+                      placeholder={getDefaultPositionForMode(settings.director_position_mode, settings.school_name, originSchoolName)}
+                    />
+                  </div>
+                </div>
+              )}
             </div>
 
             <div className="space-y-1.5">

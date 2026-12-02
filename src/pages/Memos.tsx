@@ -10,6 +10,14 @@ import Modal from '../components/Modal';
 import { DocVerificationBadge, DocVerificationCard } from '../components/DocVerificationCard';
 import { DocumentNumberingService } from '../services/documentNumberingService';
 import EndorsementQuickBank from '../components/EndorsementQuickBank';
+import {
+  fetchExecutiveRecipientProfiles,
+  fetchExecutiveSettingsAndActingProfile,
+  formatPositionHtmlLines,
+  hasExecutiveAuthority,
+  resolveExecutiveSigner,
+} from '../lib/directorIdentity';
+import type { ExecutiveProfileLike } from '../lib/directorIdentity';
 
 import { 
   Search, 
@@ -43,6 +51,7 @@ export default function Memos() {
   const [directorOpinion, setDirectorOpinion] = useState('');
   const [isSaving, setIsSaving] = useState(false);
   const [settings, setSettings] = useState<any>(null);
+  const [actingProfile, setActingProfile] = useState<ExecutiveProfileLike | null>(null);
 
   const [isAttachModalOpen, setIsAttachModalOpen] = useState(false);
   const [selectedDocForAttach, setSelectedDocForAttach] = useState<any>(null);
@@ -73,7 +82,8 @@ export default function Memos() {
   }, []);
 
   async function fetchSettings() {
-    const { data } = await supabase.from('settings').select('*').limit(1).maybeSingle();
+    const { settings: data, actingProfile: actingProf } = await fetchExecutiveSettingsAndActingProfile(supabase);
+    if (actingProf) setActingProfile(actingProf);
     if (data) {
       setSettings(data);
       setFormData(prev => ({
@@ -119,7 +129,7 @@ export default function Memos() {
     setLoading(false);
   }
 
-  const isDirector = profile?.role === 'director' || profile?.role === 'admin';
+  const isDirector = hasExecutiveAuthority(profile, settings);
 
   const getNextMemoNumber = (customDate = formData.memo_date) => {
     const docDateObj = new Date(customDate || new Date());
@@ -176,12 +186,21 @@ export default function Memos() {
         year: 'numeric'
       });
 
+      const resolvedSigner = resolveExecutiveSigner({
+        settings,
+        actorProfile: profile,
+        actingProfile,
+      });
+
       const updatedExtraData = {
         ...extraData,
         director_decision: directorDecision,
         director_opinion: directorOpinion,
         approved_date: todayThai,
-        show_director_opinion: true
+        show_director_opinion: true,
+        approved_signer_name: resolvedSigner.name,
+        approved_signer_position: resolvedSigner.position,
+        approved_signature_url: resolvedSigner.signatureUrl || '',
       };
 
       const { error } = await supabase.from('memos').update({ 
@@ -342,6 +361,10 @@ export default function Memos() {
     } catch (e) {}
 
     const data = { ...doc, ...extraData };
+    const defaultExecSigner = resolveExecutiveSigner({ settings, actingProfile });
+    const memoSignerName = data.approved_signer_name || defaultExecSigner.name || settings?.director_name || '................................................';
+    const memoSignerPositionHtml = formatPositionHtmlLines(data.approved_signer_position || defaultExecSigner.position);
+    const memoSignatureUrl = data.approved_signature_url || defaultExecSigner.signatureUrl || settings?.director_signature_url;
     const date = new Date(data.memo_date).toLocaleDateString('th-TH', {
       day: 'numeric',
       month: 'long',
@@ -493,14 +516,14 @@ export default function Memos() {
                 ความเห็นเพิ่มเติม ${data.director_opinion ? `<span style="font-family: 'THSarabunIT๙', 'TH Sarabun New', sans-serif;">${data.director_opinion}</span>` : '..........................................................................'}<br/>
                 ${!data.director_opinion ? '......................................................................................................<br/>' : ''}
                 <div style="text-align: center; margin-top: 0.5cm; line-height: 1.5; position: relative;">
-                  ${(data.status === 'approved' && settings?.director_signature_url) ? `
+                  ${(data.status === 'approved' && memoSignatureUrl) ? `
                     <div style="position: absolute; left: calc(50% + 0.5cm); transform: translateX(-50%); top: -0.9cm; width: 3.5cm; height: 1.2cm; z-index: 10; pointer-events: none;">
-                      <img src="${settings.director_signature_url}" style="width: 100%; height: 100%; object-fit: contain;" />
+                      <img src="${memoSignatureUrl}" style="width: 100%; height: 100%; object-fit: contain;" />
                     </div>
                   ` : ''}
                   (ลงชื่อ).......................................................<br/>
-                  ( ${settings?.director_name || '................................................'} )<br/>
-                  ผู้อำนวยการ${settings?.school_name || 'โรงเรียนบ้านควนโคกยา'}<br/>
+                  ( ${memoSignerName} )<br/>
+                  ${memoSignerPositionHtml}<br/>
                   วันที่ ${data.approved_date ? `<span style="font-family: 'THSarabunIT๙', 'TH Sarabun New', sans-serif;">${data.approved_date}</span>` : '......./......./.......'}
                 </div>
               </div>
@@ -645,12 +668,9 @@ export default function Memos() {
         DocumentNumberingService.confirmNumber(allocId, 'memos', insertedDoc.id).catch(() => {});
       }
 
-      // ดึงไลน์ ผอ. เพื่อเสนอตรง
-      const { data: dirProfile } = await supabase
-        .from('profiles')
-        .select('line_user_id')
-        .eq('role', 'director')
-        .maybeSingle();
+      // ดึงไลน์ ผอ. / รักษาการ ผอ. เพื่อเสนอตรง
+      const execRecipients = await fetchExecutiveRecipientProfiles(supabase, settings);
+      const dirProfile = execRecipients.find(p => p.line_user_id);
 
       if (formData.online_submit) {
         const lineMessage = `เรื่อง: ${formData.subject}\nผู้เสนอ: ${formData.requester}\nหน่วยงาน: ${formData.department}`;

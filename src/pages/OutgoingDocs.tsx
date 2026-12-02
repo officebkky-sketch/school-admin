@@ -23,6 +23,14 @@ import {
 import garuda3cm from '../assets/saraban/garuda-3cm.png';
 import { generateAIDraft } from '../lib/aiService';
 import { formatDateDMY } from '../lib/dateUtils';
+import {
+  fetchExecutiveRecipientProfiles,
+  fetchExecutiveSettingsAndActingProfile,
+  formatPositionHtmlLines,
+  hasExecutiveAuthority,
+  resolveExecutiveSigner,
+} from '../lib/directorIdentity';
+import type { ExecutiveProfileLike } from '../lib/directorIdentity';
 
 export default function OutgoingDocs() {
   const { user, profile } = useAuth();
@@ -36,6 +44,7 @@ export default function OutgoingDocs() {
   const [isAiModalOpen, setIsAiModalOpen] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [settings, setSettings] = useState<any>(null);
+  const [actingProfile, setActingProfile] = useState<ExecutiveProfileLike | null>(null);
   const [incomingDocs, setIncomingDocs] = useState<any[]>([]);
   const [aiIncomingSearch, setAiIncomingSearch] = useState('');
 
@@ -49,7 +58,7 @@ export default function OutgoingDocs() {
   const [attachFile, setAttachFile] = useState<File | null>(null);
   const [isAttaching, setIsAttaching] = useState(false);
 
-  const isDirector = profile?.role === 'director' || profile?.role === 'admin';
+  const isDirector = hasExecutiveAuthority(profile, settings);
 
   const [formData, setFormData] = useState({
     doc_number: '',
@@ -79,14 +88,16 @@ export default function OutgoingDocs() {
   }, []);
 
   async function fetchSettings() {
-    const { data } = await supabase.from('settings').select('*').limit(1).maybeSingle();
+    const { settings: data, actingProfile: actingProf } = await fetchExecutiveSettingsAndActingProfile(supabase);
+    if (actingProf) setActingProfile(actingProf);
     if (data) {
       setSettings(data);
+      const execSigner = resolveExecutiveSigner({ settings: data, actorProfile: profile, actingProfile: actingProf });
       setFormData(prev => ({
         ...prev,
         from_agency: data.school_name || 'สถานศึกษา',
-        sign_name: data.director_name || '',
-        sign_position: `ผู้อำนวยการ${data.school_name || 'สถานศึกษา'}`,
+        sign_name: execSigner.name,
+        sign_position: execSigner.position,
         contact_phone: data.phone_number || ''
       }));
     }
@@ -380,6 +391,12 @@ ${userDetail}
     } catch (e) {}
 
     const data = { ...doc, ...extraData };
+    const defaultExecSigner = resolveExecutiveSigner({ settings, actingProfile });
+    const outgoingSignerName = data.approved_signer_name || data.sign_name || defaultExecSigner.name || '................................................';
+    const outgoingSignerPositionHtml = formatPositionHtmlLines(
+      data.approved_signer_position || data.sign_position || defaultExecSigner.position || '................................................'
+    );
+    const outgoingSignatureUrl = data.approved_signature_url || defaultExecSigner.signatureUrl || settings?.director_signature_url;
     const dateObj = new Date(data.doc_date);
     const thaiMonths = ["มกราคม", "กุมภาพันธ์", "มีนาคม", "เมษายน", "พฤษภาคม", "มิถุนายน", "กรกฎาคม", "สิงหาคม", "กันยายน", "ตุลาคม", "พฤศจิกายน", "ธันวาคม"];
     
@@ -584,16 +601,16 @@ ${userDetail}
             ${data.closing_phrase ? `<div class="closing-phrase">${toThaiNumerals(data.closing_phrase)}</div>` : ''}
             <div class="footer-sign">
               <p>ขอแสดงความนับถือ</p>
-              ${(data.status === 'approved' && settings?.director_signature_url) ? `
+              ${(data.status === 'approved' && outgoingSignatureUrl) ? `
                 <div style="margin-top: 0.1cm; margin-bottom: 0.1cm; text-align: center; margin-left: -4.8cm;">
-                  <img src="${settings.director_signature_url}" style="height: 1.4cm; width: auto; mix-blend-mode: multiply;" />
+                  <img src="${outgoingSignatureUrl}" style="height: 1.4cm; width: auto; mix-blend-mode: multiply;" />
                 </div>
               ` : `
                 <div style="height: 1.6cm;"></div>
               `}
-              <div class="sig-name-block" style="${(data.status === 'approved' && settings?.director_signature_url) ? 'margin-top: 0.2cm;' : 'margin-top: 0cm;'}">
-                ( ${data.sign_name || '................................................'} )<br/>
-                ${data.sign_position || '................................................'}
+              <div class="sig-name-block" style="${(data.status === 'approved' && outgoingSignatureUrl) ? 'margin-top: 0.2cm;' : 'margin-top: 0cm;'}">
+                ( ${outgoingSignerName} )<br/>
+                ${outgoingSignerPositionHtml}
               </div>
             </div>
             <div class="contact-info">
@@ -649,12 +666,23 @@ ${userDetail}
         year: 'numeric'
       });
 
+      const resolvedSigner = resolveExecutiveSigner({
+        settings,
+        actorProfile: profile,
+        actingProfile,
+      });
+
       const updatedExtraData = {
         ...extraData,
         director_decision: directorDecision,
         director_opinion: directorOpinion,
         approved_date: todayThai,
-        show_director_signature: true
+        show_director_signature: true,
+        approved_signer_name: resolvedSigner.name,
+        approved_signer_position: resolvedSigner.position,
+        approved_signature_url: resolvedSigner.signatureUrl || '',
+        sign_name: extraData.sign_name || resolvedSigner.name,
+        sign_position: extraData.sign_position || resolvedSigner.position,
       };
 
       const { error } = await supabase.from('outgoing_docs').update({ 
@@ -839,12 +867,9 @@ ${userDetail}
       if (error) throw new Error(`บันทึกข้อมูลไม่สำเร็จ: ${error.message}`);
       const insertedDoc = insertedDocs?.[0];
 
-      // ดึงไลน์ ผอ. เพื่อเสนอตรง
-      const { data: dirProfile } = await supabase
-        .from('profiles')
-        .select('line_user_id')
-        .eq('role', 'director')
-        .maybeSingle();
+      // ดึงไลน์ ผอ. / รักษาการ ผอ. เพื่อเสนอตรง
+      const execRecipients = await fetchExecutiveRecipientProfiles(supabase, settings);
+      const dirProfile = execRecipients.find(p => p.line_user_id);
 
       if (formData.online_submit) {
         const lineMessage = `เรื่อง: ${formData.subject}\nถึง: ${formData.to_agency}\nผู้เสนอ: ${profile?.display_name || ''}`;
@@ -883,6 +908,7 @@ ${userDetail}
   }
 
   function resetForm() {
+    const execSigner = resolveExecutiveSigner({ settings, actorProfile: profile, actingProfile });
     setFormData({ 
       doc_number: getNextDocNumber(), 
       from_agency: settings?.school_name || 'สถานศึกษา', 
@@ -893,8 +919,8 @@ ${userDetail}
       sender_name: '',
       reference: '',
       closing_phrase: 'จึงเรียนมาเพื่อโปรดทราบ',
-      sign_name: settings?.director_name || '',
-      sign_position: `ผู้อำนวยการ${settings?.school_name || 'สถานศึกษา'}`,
+      sign_name: execSigner.name,
+      sign_position: execSigner.position,
       contact_phone: settings?.phone_number || '',
       footer_text: '',
       online_submit: true,

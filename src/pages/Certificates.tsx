@@ -10,6 +10,7 @@ import Modal from '../components/Modal';
 import { DocVerificationCard } from '../components/DocVerificationCard';
 import { DocumentNumberingService } from '../services/documentNumberingService';
 import { getAccurateNextSequence } from '../lib/docSequence';
+import { formatPositionHtmlLines, formatPositionSingleLine, resolveExecutiveSigner } from '../lib/directorIdentity';
 
 import { 
   Search, 
@@ -372,14 +373,15 @@ export default function Certificates() {
     setEditingDocId(null);
     const { sequence, formattedNumber } = await getNextNumber(currentYearBE);
     
+    const execSigner = resolveExecutiveSigner({ settings, actorProfile: profile });
     const newForm = {
       ...initialFormState,
       certificate_number: formattedNumber,
       doc_year: currentYearBE,
       doc_sequence: sequence,
       issuer: settings?.school_name || 'โรงเรียนบ้านควนโคกยา',
-      sign_name: settings?.director_name || 'นายเอกคณิต สิทธิศักดิ์',
-      sign_position: 'ผู้อำนวยการ' + (settings?.school_name || 'โรงเรียนบ้านควนโคกยา'),
+      sign_name: execSigner.name,
+      sign_position: formatPositionSingleLine(execSigner.position),
       content: generateTemplateContent(
         'employment',
         '',
@@ -909,7 +911,7 @@ export default function Certificates() {
                   )}
                 </div>
                 <div className="font-bold text-[15pt]">({doc.sign_name || settings?.director_name || 'นายเอกคณิต สิทธิศักดิ์'})</div>
-                <div className="text-[14pt] text-slate-800">{doc.sign_position || settings?.director_position || 'ผู้อำนวยการโรงเรียนบ้านควนโคกยา'}</div>
+                <div className="text-[14pt] text-slate-800 whitespace-pre-line">{doc.sign_position || resolveExecutiveSigner({ settings }).position}</div>
               </div>
             </div>
           </div>
@@ -1007,7 +1009,7 @@ export default function Certificates() {
               )}
             </div>
             <div className="font-bold text-[16pt]">({doc.sign_name || settings?.director_name || 'นายเอกคณิต สิทธิศักดิ์'})</div>
-            <div className="text-[14pt] text-slate-700">{doc.sign_position || settings?.director_position || 'ผู้อำนวยการโรงเรียนบ้านควนโคกยา'}</div>
+            <div className="text-[14pt] text-slate-700 whitespace-pre-line">{doc.sign_position || resolveExecutiveSigner({ settings }).position}</div>
           </div>
         </div>
 
@@ -1109,8 +1111,9 @@ export default function Certificates() {
       const nextSeq = await getAccurateNextSequence(supabase, 'certificates', currentYearBE, startingSeq);
       const prefix = (settings?.certificate_doc_prefix || '').trim();
       const schoolName = settings?.school_name || 'โรงเรียนบ้านควนโคกยา';
-      const directorName = settings?.director_name || 'นายเอกคณิต สิทธิศักดิ์';
-      const directorPos = settings?.director_position || 'ผู้อำนวยการโรงเรียนบ้านควนโคกยา';
+      const execSigner = resolveExecutiveSigner({ settings, actorProfile: profile });
+      const directorName = execSigner.name;
+      const directorPos = formatPositionSingleLine(execSigner.position);
       const todayIso = new Date().toISOString().split('T')[0];
 
       const selectedStudentsList = batchStudents.filter(s => batchSelectedIds.has(s.id));

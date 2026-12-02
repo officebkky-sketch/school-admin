@@ -7,6 +7,12 @@ import { sendLineNotification, sendInteractiveFlexMessage, sendBulkFlexCarousel 
 import { sendTelegramNotification, getVercelBaseUrl, escapeHtml } from '../lib/telegramNotify';
 import { applyDigitalStamps, getDefaultStampPlacements, resolveDirectorPlacementFromRemark } from '../lib/pdfService';
 import type { DocumentStampPlacements } from '../lib/pdfService';
+import {
+  fetchExecutiveSettingsAndActingProfile,
+  hasExecutiveAuthority,
+  resolveExecutiveSigner
+} from '../lib/directorIdentity';
+import type { DirectorIdentitySettings, ExecutiveProfileLike } from '../lib/directorIdentity';
 import { summarizeDocument } from '../lib/aiService';
 import { formatDateDMY } from '../lib/dateUtils';
 import Modal from '../components/Modal';
@@ -55,7 +61,8 @@ export default function IncomingDocs() {
   const [assignPlacements, setAssignPlacements] = useState<DocumentStampPlacements>(() => getDefaultStampPlacements(1, 1));
   const [showNewPdfPlacer, setShowNewPdfPlacer] = useState(true);
   const [showAssignPdfPlacer, setShowAssignPdfPlacer] = useState(true);
-  const [dirSettings, setDirSettings] = useState<{ school_name?: string; director_name?: string; director_signature_url?: string } | null>(null);
+  const [dirSettings, setDirSettings] = useState<DirectorIdentitySettings | null>(null);
+  const [actingProfile, setActingProfile] = useState<ExecutiveProfileLike | null>(null);
 
   const openNewDocModal = async () => {
     setStampPlacements(getDefaultStampPlacements(1, 1));
@@ -124,14 +131,12 @@ export default function IncomingDocs() {
   useEffect(() => { 
     fetchDocs(); 
     fetchTeachers();
-    supabase
-      .from('settings')
-      .select('school_name, director_name, director_signature_url')
-      .limit(1)
-      .maybeSingle()
-      .then(({ data }) => {
-        if (data) setDirSettings(data);
-      });
+    fetchExecutiveSettingsAndActingProfile(supabase)
+      .then(({ settings: s, actingProfile: ap }) => {
+        if (s) setDirSettings(s);
+        if (ap) setActingProfile(ap);
+      })
+      .catch(err => console.warn('Failed to fetch executive settings:', err));
   }, []);
 
   async function fetchDocs(yearToFetch = selectedYear) {
@@ -193,12 +198,12 @@ export default function IncomingDocs() {
           if (!response.ok) throw new Error(`ไม่สามารถดาวน์โหลดไฟล์ได้ (Status: ${response.status})`);
           
           const pdfBuffer = await response.arrayBuffer();
-          const { data: setts } = await supabase.from('settings').select('school_name, director_name, director_signature_url').limit(1).maybeSingle();
- 
-          const schoolLabel = setts?.school_name 
-            ? (setts.school_name.startsWith('โรงเรียน') ? setts.school_name : `โรงเรียน${setts.school_name}`)
-            : '';
-          const directorPosition = schoolLabel ? `ผู้อำนวยการ${schoolLabel}` : 'ผู้อำนวยการโรงเรียน';
+          const { settings: setts, actingProfile: latestActing } = await fetchExecutiveSettingsAndActingProfile(supabase);
+          const resolvedSigner = resolveExecutiveSigner({
+            settings: setts,
+            actorProfile: profile,
+            actingProfile: latestActing,
+          });
 
           const dirPos = assignPlacements.director;
           const resolvedDirPage = dirPos?.pageNumber || assignForm.stamp_page;
@@ -210,10 +215,10 @@ export default function IncomingDocs() {
             undefined, // Do NOT re-stamp proposal info
             {
               order: assignForm.instruction,
-              signer: setts?.director_name || 'ผู้อำนวยการโรงเรียน',
-              position: directorPosition,
+              signer: resolvedSigner.name,
+              position: resolvedSigner.position,
               date: new Date().toISOString().split('T')[0],
-              signatureUrl: setts?.director_signature_url,
+              signatureUrl: resolvedSigner.signatureUrl,
               pageNumber: resolvedDirPage,
               xPercent: dirPos?.xPercent,
               yPercent: dirPos?.yPercent,
@@ -958,10 +963,15 @@ export default function IncomingDocs() {
     setAttachments([...attachments, ...files]);
   };
 
-  const isDirector = profile?.role === 'director' || profile?.role === 'admin';
+  const isDirector = hasExecutiveAuthority(profile, dirSettings);
   const isAdmin = profile?.role === 'admin';
   const extraPerms = profile?.extra_permissions || {};
   const hasAccess = isDirector || extraPerms.access_administrative;
+  const previewExecutiveSigner = resolveExecutiveSigner({
+    settings: dirSettings,
+    actorProfile: profile,
+    actingProfile,
+  });
 
   async function performAIScan(fileToScan: File) {
     if (!fileToScan) return;
@@ -1514,12 +1524,10 @@ export default function IncomingDocs() {
                   }}
                   directorPreview={{
                     order: 'คำสั่งการผู้อำนวยการ (วางตำแหน่งล่วงหน้า)',
-                    signer: dirSettings?.director_name || 'ผู้อำนวยการโรงเรียน',
-                    position: dirSettings?.school_name
-                      ? `ผู้อำนวยการ${dirSettings.school_name.startsWith('โรงเรียน') ? dirSettings.school_name : `โรงเรียน${dirSettings.school_name}`}`
-                      : 'ผู้อำนวยการโรงเรียน',
+                    signer: previewExecutiveSigner.name,
+                    position: previewExecutiveSigner.position,
                     date: formData.doc_date,
-                    signatureUrl: dirSettings?.director_signature_url,
+                    signatureUrl: previewExecutiveSigner.signatureUrl,
                   }}
                 />
               </div>
@@ -1837,12 +1845,10 @@ export default function IncomingDocs() {
                   visibleKeys={['director']}
                   directorPreview={{
                     order: assignForm.instruction || 'คำสั่งการผู้อำนวยการ...',
-                    signer: dirSettings?.director_name || 'ผู้อำนวยการโรงเรียน',
-                    position: dirSettings?.school_name
-                      ? `ผู้อำนวยการ${dirSettings.school_name.startsWith('โรงเรียน') ? dirSettings.school_name : `โรงเรียน${dirSettings.school_name}`}`
-                      : 'ผู้อำนวยการโรงเรียน',
+                    signer: previewExecutiveSigner.name,
+                    position: previewExecutiveSigner.position,
                     date: new Date().toISOString().split('T')[0],
-                    signatureUrl: dirSettings?.director_signature_url,
+                    signatureUrl: previewExecutiveSigner.signatureUrl,
                   }}
                 />
               </div>

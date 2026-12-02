@@ -7,6 +7,18 @@ import {
   resolveDirectorPlacementFromRemark,
   type DirectorStampData,
 } from '../src/lib/pdfService.js';
+import {
+  fetchExecutiveRecipientProfiles,
+  fetchExecutiveSettingsAndActingProfile,
+  hasExecutiveAuthority,
+  resolveExecutiveSigner,
+} from '../src/lib/directorIdentity.js';
+
+async function isLineExecutiveAuthorized(profile: any, supabaseClient: any): Promise<boolean> {
+  if (hasExecutiveAuthority(profile)) return true;
+  const { settings } = await fetchExecutiveSettingsAndActingProfile(supabaseClient);
+  return hasExecutiveAuthority(profile, settings);
+}
 
 declare const process: any;
 declare const Buffer: any;
@@ -119,7 +131,7 @@ export default async function handler(req: any, res: any) {
             // เช็คว่าเป็นคำสั่งเรียกดูงานค้างของครูหรือไม่
             if (['รายงานผล', 'ส่งงาน', 'งานค้าง', 'งานของฉัน', 'เช็คงาน', 'งานมอบหมาย', 'ภารกิจ'].some(k => userMsg.includes(k))) {
               await handleListPending(event, new URLSearchParams(''), profile);
-            } else if ((profile.role === 'director' || profile.role === 'admin') && (userMsg.includes('รอสั่งการ') || userMsg.includes('รอเกษียณ'))) {
+            } else if ((await isLineExecutiveAuthorized(profile, supabaseAdmin)) && (userMsg.includes('รอสั่งการ') || userMsg.includes('รอเกษียณ'))) {
               await handleListPendingDocs(event, profile);
             } else {
               await handleFastAI(event.replyToken, userMsg, profile);
@@ -1117,16 +1129,13 @@ async function executeDocAssignment(docId: string, teacherId: string, instructio
     // ดึงพิกัดและหน้าประทับตรา ผอ. จาก JSON remark (รองรับ director_pos ที่ลากวางล่วงหน้าบนเว็บ)
     const directorPlacement = resolveDirectorPlacementFromRemark(doc.remark);
 
-    // 2. ดึงข้อมูล ผอ. และโรงเรียน จาก Settings สำหรับประทับตรา
-    const { data: settings } = await supabaseAdmin
-      .from('settings')
-      .select('school_name, director_name, director_signature_url')
-      .single();
-
-    const schoolLabel = settings?.school_name 
-      ? (settings.school_name.startsWith('โรงเรียน') ? settings.school_name : `โรงเรียน${settings.school_name}`)
-      : '';
-    const directorPosition = schoolLabel ? `ผู้อำนวยการ${schoolLabel}` : 'ผู้อำนวยการโรงเรียน';
+    // 2. ดึงข้อมูล ผอ. / รักษาการ ผอ. และโรงเรียน จาก Settings สำหรับประทับตรา
+    const { settings, actingProfile } = await fetchExecutiveSettingsAndActingProfile(supabaseAdmin);
+    const resolvedSigner = resolveExecutiveSigner({
+      settings,
+      actorProfile: profile,
+      actingProfile,
+    });
 
     // 3. เริ่มดำเนินการประทับตรา PDF บน server (ถ้าเป็นไฟล์ PDF และอยู่บน Supabase)
     let finalFileUrl = doc.file_url;
@@ -1139,10 +1148,10 @@ async function executeDocAssignment(docId: string, teacherId: string, instructio
           const stampedBytes = await applyStampsOnServer(pdfBuffer, {
             ...directorPlacement,
             order: instruction,
-            signer: settings?.director_name || profile.display_name || 'ผู้อำนวยการโรงเรียน',
-            position: directorPosition,
+            signer: resolvedSigner.name,
+            position: resolvedSigner.position,
             date: bkkDate,
-            signatureUrl: settings?.director_signature_url || profile.signature_url,
+            signatureUrl: resolvedSigner.signatureUrl,
           });
 
           // อัปโหลดไฟล์ประทับตราทับไปที่ Supabase Storage ก่อนเพื่อสำรองข้อมูลชั่วคราว
@@ -1334,8 +1343,8 @@ async function handleApproveDoc(event: any, params: URLSearchParams, profile: an
   const id = params.get('id');
   const replyToken = event.replyToken;
 
-  if (profile.role !== 'director' && profile.role !== 'admin') {
-    await replyToLine(replyToken, '❌ ขออภัยค่ะ ปุ่มนี้สำหรับผู้อำนวยการดำเนินการเท่านั้นนะคะ 🌸');
+  if (!(await isLineExecutiveAuthorized(profile, supabaseAdmin))) {
+    await replyToLine(replyToken, '❌ ขออภัยค่ะ ปุ่มนี้สำหรับผู้อำนวยการ/ผู้รักษาการฯ ดำเนินการเท่านั้นนะคะ 🌸');
     return;
   }
 
@@ -1425,8 +1434,8 @@ async function handleRejectDoc(event: any, params: URLSearchParams, profile: any
   const id = params.get('id');
   const replyToken = event.replyToken;
 
-  if (profile.role !== 'director' && profile.role !== 'admin') {
-    await replyToLine(replyToken, '❌ ขออภัยค่ะ ปุ่มนี้สำหรับผู้อำนวยการดำเนินการเท่านั้นนะคะ 🌸');
+  if (!(await isLineExecutiveAuthorized(profile, supabaseAdmin))) {
+    await replyToLine(replyToken, '❌ ขออภัยค่ะ ปุ่มนี้สำหรับผู้อำนวยการ/ผู้รักษาการฯ ดำเนินการเท่านั้นนะคะ 🌸');
     return;
   }
 
@@ -1451,8 +1460,8 @@ async function handleStartAssign(event: any, params: URLSearchParams, profile: a
   const docId = params.get('id');
   const replyToken = event.replyToken;
 
-  if (profile.role !== 'director' && profile.role !== 'admin') {
-    await replyToLine(replyToken, '❌ ขออภัยค่ะ ปุ่มนี้สำหรับผู้อำนวยการดำเนินการเท่านั้นนะคะ 🌸');
+  if (!(await isLineExecutiveAuthorized(profile, supabaseAdmin))) {
+    await replyToLine(replyToken, '❌ ขออภัยค่ะ ปุ่มนี้สำหรับผู้อำนวยการ/ผู้รักษาการฯ ดำเนินการเท่านั้นนะคะ 🌸');
     return;
   }
 
@@ -1511,7 +1520,7 @@ async function handleAssignTeacher(event: any, params: URLSearchParams, profile:
   const teacherId = params.get('teacher_id');
   const replyToken = event.replyToken;
 
-  if (profile.role !== 'director' && profile.role !== 'admin') {
+  if (!(await isLineExecutiveAuthorized(profile, supabaseAdmin))) {
     await replyToLine(replyToken, '❌ ไม่มีสิทธิ์ดำเนินการค่ะ');
     return;
   }
@@ -1558,7 +1567,7 @@ async function handleConfirmAssign(event: any, params: URLSearchParams, profile:
   const instruction = params.get('instruction') || 'มอบดำเนินการ';
   const replyToken = event.replyToken;
 
-  if (profile.role !== 'director' && profile.role !== 'admin') {
+  if (!(await isLineExecutiveAuthorized(profile, supabaseAdmin))) {
     await replyToLine(replyToken, '❌ ไม่มีสิทธิ์ดำเนินการค่ะ');
     return;
   }
@@ -1620,14 +1629,11 @@ async function handleAcknowledge(event: any, params: URLSearchParams, profile: a
     // แจ้งเตือนในกลุ่มไลน์โรงเรียน
     await pushToLine(undefined, `👍 คุณครู ${profile.display_name} กดรับทราบงานเรื่อง "${docSubject}" เรียบร้อยแล้วค่ะ 🌸`);
 
-    // แจ้งเตือน ผอ. (รองรับกรณีมีผู้อำนวยการหลายคน ใช้ .limit(1) เพื่อป้องกัน PGRST116)
-    const { data: directors } = await supabaseAdmin
-      .from('profiles')
-      .select('line_user_id')
-      .eq('role', 'director')
-      .limit(5);
+    // แจ้งเตือน ผอ. / รักษาการ ผอ.
+    const { settings: execSettings } = await fetchExecutiveSettingsAndActingProfile(supabaseAdmin);
+    const directors = await fetchExecutiveRecipientProfiles(supabaseAdmin, execSettings);
 
-    if (directors && directors.length > 0) {
+    if (directors.length > 0) {
       for (const dir of directors) {
         if (dir.line_user_id) {
           await pushToLine(dir.line_user_id, `👍 คุณครู ${profile.display_name} กดรับทราบงานเรื่อง "${docSubject}" แล้วค่ะ`);
@@ -1714,8 +1720,8 @@ async function handleListPending(event: any, params: URLSearchParams, profile: a
 
 async function handleListPendingDocs(event: any, profile: any) {
   const replyToken = event.replyToken;
-  if (profile.role !== 'director' && profile.role !== 'admin') {
-    await replyToLine(replyToken, '❌ ขออภัยค่ะ เมนูนี้สำหรับผู้อำนวยการเช็คหนังสือรอเกษียณเท่านั้นนะคะ 🌸');
+  if (!(await isLineExecutiveAuthorized(profile, supabaseAdmin))) {
+    await replyToLine(replyToken, '❌ ขออภัยค่ะ เมนูนี้สำหรับผู้อำนวยการ/ผู้รักษาการฯ เช็คหนังสือรอเกษียณเท่านั้นนะคะ 🌸');
     return;
   }
 
@@ -1825,8 +1831,8 @@ async function handleClose(event: any, params: URLSearchParams, profile: any) {
   const assignmentId = params.get('id');
   const replyToken = event.replyToken;
 
-  if (profile.role !== 'director' && profile.role !== 'admin') {
-    await replyToLine(replyToken, '❌ สิทธิ์การปิดงานเป็นของผู้อำนวยการเท่านั้นค่ะ 🌸');
+  if (!(await isLineExecutiveAuthorized(profile, supabaseAdmin))) {
+    await replyToLine(replyToken, '❌ สิทธิ์การปิดงานเป็นของผู้อำนวยการ/ผู้รักษาการฯ เท่านั้นค่ะ 🌸');
     return;
   }
 
@@ -1870,8 +1876,8 @@ async function handleFeedback(event: any, params: URLSearchParams, profile: any)
   const assignmentId = params.get('id');
   const replyToken = event.replyToken;
 
-  if (profile.role !== 'director' && profile.role !== 'admin') {
-    await replyToLine(replyToken, '❌ ขออภัยค่ะ ฟังก์ชันนี้สำหรับผู้อำนวยการสั่งการเท่านั้นค่ะ 🌸');
+  if (!(await isLineExecutiveAuthorized(profile, supabaseAdmin))) {
+    await replyToLine(replyToken, '❌ ขออภัยค่ะ ฟังก์ชันนี้สำหรับผู้อำนวยการ/ผู้รักษาการฯ สั่งการเท่านั้นค่ะ 🌸');
     return;
   }
 
@@ -1988,12 +1994,9 @@ async function handlePendingAction(event: any, pendingState: any, profile: any, 
 
       await replyToLine(replyToken, `✅ บันทึกคำรายงานผลและส่งมอบงานเรื่อง "${assign.incoming_docs?.subject}" เสนอผู้อำนวยการเรียบร้อยแล้วค่ะ ขอบคุณมากนะคะคุณครู 🌸`);
 
-      // ค้นหาไลน์ ผอ. เพื่อส่งรายงานไปแจ้งเตือนโต้กลับ (รองรับ director หลายคน ป้องกัน PGRST116)
-      const { data: directorsList } = await supabaseAdmin
-        .from('profiles')
-        .select('line_user_id')
-        .eq('role', 'director')
-        .limit(5);
+      // ค้นหาไลน์ ผอ. / รักษาการ ผอ. เพื่อส่งรายงานไปแจ้งเตือนโต้กลับ
+      const { settings: execSettings } = await fetchExecutiveSettingsAndActingProfile(supabaseAdmin);
+      const directorsList = await fetchExecutiveRecipientProfiles(supabaseAdmin, execSettings);
 
       const docSubject = assign.incoming_docs?.subject || 'งานที่มอบหมาย';
       const dirMessage = `📊 คุณครู ${profile.display_name} ได้รายงานผลงาน\nเรื่อง: ${docSubject}\n\nผลงาน: "${userMsg}"`;
@@ -2003,7 +2006,7 @@ async function handlePendingAction(event: any, pendingState: any, profile: any, 
         { label: '💬 สั่งเพิ่มเติม', type: 'postback' as const, data: `action=feedback&id=${assignment_id}`, color: '#007AFF' }
       ];
 
-      const firstDirectorLineId = directorsList?.find(d => d.line_user_id)?.line_user_id || undefined;
+      const firstDirectorLineId = directorsList.find(d => d.line_user_id)?.line_user_id || undefined;
       await pushToLineFlex(
         firstDirectorLineId, // ผอ. หรือ กลุ่ม
         '📊 สรุปรายงานการดำเนินงาน',

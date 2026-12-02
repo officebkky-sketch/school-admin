@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { supabase } from '../lib/supabase';
 import { uploadFile } from '../lib/storage';
 import { useAuth } from '../contexts/AuthContext';
+import { hasExecutiveAuthority } from '../lib/directorIdentity';
 import Modal from '../components/Modal';
 import { 
   UserPlus, 
@@ -207,7 +208,7 @@ export default function Teachers() {
   );
 
   const isAdmin = profile?.role === 'admin';
-  const isDirector = profile?.role === 'director' || isAdmin;
+  const isDirector = hasExecutiveAuthority(profile);
   const extraPerms = profile?.extra_permissions || {};
   const hasAccess = isDirector || extraPerms.access_hr;
 

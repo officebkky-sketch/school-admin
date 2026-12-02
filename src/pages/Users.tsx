@@ -34,6 +34,7 @@ export default function UsersManagement() {
   const [selectedUserForPerm, setSelectedUserForPerm] = useState<any>(null);
 
   const MODULE_PERMISSIONS = [
+    { key: 'acting_director', label: 'รักษาการในตำแหน่ง ผอ. (เกษียณ/อนุมัติเอกสารแทน)', icon: <UserCheck size={18} /> },
     { key: 'access_administrative', label: 'งานสารบรรณ (รับ-ส่ง/คำสั่ง)', icon: <FileDown size={18} /> },
     { key: 'access_hr', label: 'งานบุคคล (จัดการครู/WFH)', icon: <UserCheck size={18} /> },
     { key: 'access_student_affairs', label: 'งานทะเบียน (ข้อมูลนักเรียน/รายงานเวลาเรียน)', icon: <UsersIcon size={18} /> },
@@ -264,7 +265,16 @@ export default function UsersManagement() {
                       </div>
                     </div>
                   </td>
-                  <td className="py-5 px-4">{getRoleBadge(user.role)}</td>
+                  <td className="py-5 px-4">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {getRoleBadge(user.role)}
+                      {user.extra_permissions?.acting_director && (
+                        <span className="px-2.5 py-1 bg-indigo-50 text-indigo-700 rounded-full text-[10px] font-black border border-indigo-200">
+                          รักษาการ ผอ.
+                        </span>
+                      )}
+                    </div>
+                  </td>
                   <td className="py-5 px-4">
                     <div className="relative w-48">
                        <select 

@@ -1,5 +1,6 @@
 import { createClient } from '@supabase/supabase-js';
 import { waitUntil } from '@vercel/functions';
+import { fetchExecutiveRecipientProfiles } from '../src/lib/directorIdentity.js';
 
 declare const process: any;
 
@@ -549,9 +550,9 @@ ${customSop ? `\n[แนวปฏิบัติเฉพาะและภา�
           callback_data: `action=start_assign&id=${docId}`
         }]);
 
-        // ส่งให้ ผอ. ส่วนตัว
-        const { data: directors } = await supabase.from('profiles').select('telegram_chat_id').eq('role', 'director');
-        if (directors) {
+        // ส่งให้ ผอ. / รักษาการ ผอ. ส่วนตัว
+        const directors = await fetchExecutiveRecipientProfiles(supabase, settings);
+        if (directors.length > 0) {
           for (const dir of directors) {
             if (dir.telegram_chat_id) {
               await sendTelegramMessage(botToken, dir.telegram_chat_id, notifyMsg, { inline_keyboard: inlineButtons });
@@ -572,8 +573,8 @@ ${customSop ? `\n[แนวปฏิบัติเฉพาะและภา�
       try {
         await supabase.from('incoming_docs').update({ ai_status: 'failed' }).eq('id', docId);
         if (botToken && !silent) {
-          const { data: admins } = await supabase.from('profiles').select('telegram_chat_id').in('role', ['admin', 'director']);
-          if (admins) {
+          const admins = await fetchExecutiveRecipientProfiles(supabase, undefined, true);
+          if (admins.length > 0) {
             for (const adm of admins) {
               if (adm.telegram_chat_id) {
                 const alertMsg = `⚠️ <b>แจ้งเตือนข้อผิดพลาด OCR</b>\n\nเกิดข้อผิดพลาดขณะวิเคราะห์เอกสาร ID: <code>${docId}</code>\n❌ <b>รายละเอียด:</b> ${escapeHtml(err.message || 'Unknown error')}`;

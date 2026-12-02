@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { supabase } from '../lib/supabase';
 import { useAuth } from '../contexts/AuthContext';
+import { hasExecutiveAuthority } from '../lib/directorIdentity';
 import { 
   Bot, 
   Send, 
@@ -294,7 +295,7 @@ export default function AICowork() {
   }
 
   async function handleKnowledgeUpload(e: React.ChangeEvent<HTMLInputElement>) {
-    if (profile?.role !== 'admin' && profile?.role !== 'director') {
+    if (!hasExecutiveAuthority(profile)) {
       alert('ขออภัยค่ะ เฉพาะผู้ดูแลระบบหรือผู้อำนวยการเท่านั้นที่มีสิทธิ์เพิ่มข้อมูลคลังสมองส่วนกลาง');
       return;
     }
@@ -329,7 +330,7 @@ export default function AICowork() {
   }
 
   async function handleDeleteKnowledge(fileName: string) {
-    if (profile?.role !== 'admin' && profile?.role !== 'director') {
+    if (!hasExecutiveAuthority(profile)) {
       alert('ขออภัยค่ะ เฉพาะผู้ดูแลระบบหรือผู้อำนวยการเท่านั้นที่มีสิทธิ์ลบข้อมูลคลังสมองส่วนกลาง');
       return;
     }
@@ -475,7 +476,7 @@ export default function AICowork() {
         >
           <FileSearch size={18} /> ตรวจเอกสารอัจฉริยะ
         </button>
-        {(profile?.role === 'admin' || profile?.role === 'director') && (
+        {hasExecutiveAuthority(profile) && (
           <button 
             onClick={() => setActiveTab('intelligence')} 
             className={`flex items-center gap-2 px-6 py-2.5 rounded-xl font-black text-sm transition-all ${activeView === 'intelligence' ? 'bg-brand-primary text-white shadow-lg' : 'text-slate-400 hover:bg-slate-50'}`}
@@ -811,7 +812,7 @@ export default function AICowork() {
         </div>
       )}
 
-      {activeView === 'intelligence' && (profile?.role === 'admin' || profile?.role === 'director') && (
+      {activeView === 'intelligence' && hasExecutiveAuthority(profile) && (
         <div className="flex-1 flex flex-col bg-white rounded-[40px] border border-slate-100 shadow-sm overflow-hidden">
           <div className="p-10 border-b border-slate-50 bg-gradient-to-r from-blue-50/50 to-indigo-50/50 flex justify-between items-center">
             <div>

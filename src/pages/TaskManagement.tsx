@@ -4,6 +4,7 @@ import { sendLineNotification } from '../lib/lineNotify';
 import { sendTelegramNotification, escapeHtml } from '../lib/telegramNotify';
 import { uploadFileToDrive } from '../lib/storage';
 import { useAuth } from '../contexts/AuthContext';
+import { hasExecutiveAuthority } from '../lib/directorIdentity';
 import Modal from '../components/Modal';
 import { 
   ClipboardList, 
@@ -340,7 +341,7 @@ export default function TaskManagement() {
       `${t.teachers?.first_name} ${t.teachers?.last_name}`.toLowerCase().includes(searchTerm.toLowerCase()));
     
     const isAdmin = profile?.role === 'admin';
-    const isDirector = profile?.role === 'director' || isAdmin;
+    const isDirector = hasExecutiveAuthority(profile);
     const userEmail = user?.email?.toLowerCase();
     const teacherEmail = t.teachers?.email?.toLowerCase();
     const isAssignedToMe = userEmail && teacherEmail && userEmail === teacherEmail;
@@ -408,7 +409,7 @@ export default function TaskManagement() {
         ) : (
           filteredTasks.map((task, index) => {
             const isAdmin = profile?.role === 'admin';
-            const isDirector = profile?.role === 'director' || isAdmin;
+            const isDirector = hasExecutiveAuthority(profile);
             const isAssignedTeacher = user?.email === task.teachers?.email;
             const canAction = isDirector || isAssignedTeacher;
 

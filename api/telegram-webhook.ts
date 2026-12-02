@@ -8,6 +8,14 @@ import {
   resolveDirectorPlacementFromRemark,
   type DirectorStampData,
 } from '../src/lib/pdfService.js';
+import {
+  fetchExecutiveRecipientProfiles,
+  fetchExecutiveSettingsAndActingProfile,
+  hasExecutiveAuthority,
+  isActingDirectorProfile,
+  isExecutiveRecipient,
+  resolveExecutiveSigner,
+} from '../src/lib/directorIdentity.js';
 
 // ============================================================
 // Telegram Bot Webhook API
@@ -429,7 +437,7 @@ async function syncUnifiedAllocation(
 }
 
 /** Smart Data Fetch — ดึงข้อมูลจริงจากฐานข้อมูลตามหมวดคำถาม (เทียบเท่า LINE Bot) */
-async function smartFetchContext(message: string, currentYear: string, supabase: any, schoolId?: string, profileLinked?: any): Promise<string> {
+async function smartFetchContext(message: string, currentYear: string, supabase: any, schoolId?: string, profileLinked?: any, settings?: any): Promise<string> {
   const msg = message.toLowerCase();
   const targetClass = extractClassLevel(message);
 
@@ -469,9 +477,9 @@ async function smartFetchContext(message: string, currentYear: string, supabase:
     {
       keys: ['ค้างเกษียณ', 'รอเกษียณ', 'ยังไม่ได้เกษียณ', 'ยังไม่เกษียณ', 'ผอ. ยังไม่ได้ทำ', 'ผอ. ยังไม่สั่ง', 'ค้างผอ', 'หนังสือค้าง', 'รอสั่งการ', 'ค้างสั่งการ'],
       fetch: async () => {
-        // 🛡️ Security Guard: ตรวจสอบสิทธิ์ ผอ. หรือ แอดมิน เท่านั้น
-        if (profileLinked?.role !== 'director' && profileLinked?.role !== 'admin') {
-          return 'ผู้สอบถามไม่มีสิทธิ์เข้าถึงข้อมูลหนังสือรอเกษียณของผู้อำนวยการ (สงวนสิทธิ์เฉพาะผู้อำนวยการและผู้ดูแลระบบ)';
+        // 🛡️ Security Guard: ตรวจสอบสิทธิ์ ผอ. / รักษาการ ผอ. หรือ แอดมิน เท่านั้น
+        if (!hasExecutiveAuthority(profileLinked, settings)) {
+          return 'ผู้สอบถามไม่มีสิทธิ์เข้าถึงข้อมูลหนังสือรอเกษียณของผู้อำนวยการ (สงวนสิทธิ์เฉพาะผู้อำนวยการ ผู้รักษาการฯ และผู้ดูแลระบบ)';
         }
 
         let query = supabase.from('incoming_docs').select('id, doc_sequence, doc_number, subject, from_agency, doc_date, urgency, status, file_url, attachment_urls');
@@ -513,13 +521,19 @@ async function smartFetchContext(message: string, currentYear: string, supabase:
         if (schoolId) teachersQuery = teachersQuery;
         let { data: teachers } = await teachersQuery;
         if (!teachers || teachers.length === 0) {
-          let profilesQuery = supabase.from('profiles').select('id, display_name, email, role, status');
+          let profilesQuery = supabase.from('profiles').select('id, display_name, email, role, status, extra_permissions');
           if (schoolId) profilesQuery = profilesQuery;
           const { data: profiles } = await profilesQuery;
           if (profiles && profiles.length > 0) {
             teachers = profiles.map((p: any) => ({
               id: p.id, prefix: '', first_name: p.display_name || p.email?.split('@')[0], last_name: '',
-              position: p.role === 'admin' ? 'ผู้ดูแลระบบ' : p.role === 'director' ? 'ผู้อำนวยการ' : 'ครู',
+              position: p.role === 'admin'
+                ? 'ผู้ดูแลระบบ'
+                : isActingDirectorProfile(p, settings)
+                  ? 'รักษาการในตำแหน่งผู้อำนวยการ'
+                  : p.role === 'director'
+                    ? 'ผู้อำนวยการ'
+                    : 'ครู',
               department: 'ทั่วไป', phone: '', email: p.email, status: p.status
             }));
           }
@@ -843,7 +857,7 @@ function formatContextDataForHumans(contextData: string): string {
 }
 
 /** สร้างปุ่ม Inline Keyboard จาก Context Data อัตโนมัติ เพื่อรองรับทั้งโหมด AI และ Fallback */
-function buildReplyMarkupFromContext(contextData: string, cleanedText: string, profileLinked: any): any {
+function buildReplyMarkupFromContext(contextData: string, cleanedText: string, profileLinked: any, settings?: any): any {
   if (!contextData) return undefined;
   const isReportIntent = ['งานค้าง', 'งานของฉัน', 'ยังไม่ได้ส่ง', 'ยังไม่ได้รายงาน', 'งานที่มอบหมายค้าง', 'รายงานผล', 'ส่งรายงาน', 'ส่งงาน'].some(k => cleanedText.includes(k));
   const inlineKeyboard: any[] = [];
@@ -898,7 +912,7 @@ function buildReplyMarkupFromContext(contextData: string, cleanedText: string, p
             inlineKeyboard.push(rowButtons);
           }
 
-          if ((profileLinked?.role === 'director' || profileLinked?.role === 'admin') && status === 'pending' && !isReportIntent) {
+          if (hasExecutiveAuthority(profileLinked, settings) && status === 'pending' && !isReportIntent) {
             inlineKeyboard.push([
               { text: `✍️ เกษียณสั่งการหนังสือ เลขที่ ${docNum || ''}`, callback_data: `action=start_assign&id=${docId}` }
             ]);
@@ -1145,16 +1159,12 @@ async function executeDocAssignment(
 
     const directorPlacement = resolveDirectorPlacementFromRemark(doc.remark);
 
-    const { data: settings } = await supabase
-      .from('settings')
-      .select('school_name, director_name, director_signature_url')
-      .limit(1)
-      .maybeSingle();
-
-    const schoolLabel = settings?.school_name 
-      ? (settings.school_name.startsWith('โรงเรียน') ? settings.school_name : `โรงเรียน${settings.school_name}`)
-      : '';
-    const directorPosition = schoolLabel ? `ผู้อำนวยการ${schoolLabel}` : 'ผู้อำนวยการโรงเรียน';
+    const { settings, actingProfile } = await fetchExecutiveSettingsAndActingProfile(supabase);
+    const resolvedSigner = resolveExecutiveSigner({
+      settings,
+      actorProfile: profile,
+      actingProfile,
+    });
 
     let finalFileUrl = doc.file_url;
     if (doc.file_url && doc.file_url.includes('supabase.co') && doc.file_url.toLowerCase().includes('.pdf')) {
@@ -1166,10 +1176,10 @@ async function executeDocAssignment(
           const stampedBytes = await applyStampsOnServer(pdfBuffer, {
             ...directorPlacement,
             order: instruction,
-            signer: settings?.director_name || profile.display_name || 'ผู้อำนวยการโรงเรียน',
-            position: directorPosition,
+            signer: resolvedSigner.name,
+            position: resolvedSigner.position,
             date: bkkDate,
-            signatureUrl: settings?.director_signature_url || profile.signature_url,
+            signatureUrl: resolvedSigner.signatureUrl,
           });
 
           const pathSegments = doc.file_url.split('/');
@@ -1559,10 +1569,10 @@ async function handleProcurementCallback(
     return;
   }
 
-  // 3. กรณี: ผู้อำนวยการอนุมัติจัดซื้อจัดจ้าง (prc_dok)
+  // 3. กรณี: ผู้อำนวยการ / ผู้รักษาการฯ อนุมัติจัดซื้อจัดจ้าง (prc_dok)
   if (action === 'prc_dok') {
-    if (profileLinked.role !== 'director' && profileLinked.role !== 'admin') {
-      await answerCallbackQuery(botToken, callbackQuery.id, '❌ ขออภัยค่ะ สิทธิ์การอนุมัติต้องเป็นผู้อำนวยการโรงเรียนเท่านั้นค่ะ 🌸', true);
+    if (!hasExecutiveAuthority(profileLinked, settings)) {
+      await answerCallbackQuery(botToken, callbackQuery.id, '❌ ขออภัยค่ะ สิทธิ์การอนุมัติต้องเป็นผู้อำนวยการ/ผู้รักษาการฯ เท่านั้นค่ะ 🌸', true);
       return;
     }
 
@@ -1730,6 +1740,10 @@ async function handleProcurementCallback(
 
   // 4. กรณี: ส่งกลับแก้ไข / ไม่อนุมัติ (prc_rej)
   if (action === 'prc_rej') {
+    if (!hasExecutiveAuthority(profileLinked, settings)) {
+      await answerCallbackQuery(botToken, callbackQuery.id, '❌ ขออภัยค่ะ สิทธิ์การพิจารณาต้องเป็นผู้อำนวยการ/ผู้รักษาการฯ เท่านั้นค่ะ 🌸', true);
+      return;
+    }
     await answerCallbackQuery(botToken, callbackQuery.id, '↩️ บันทึกการส่งกลับแก้ไขแล้วค่ะ');
 
     await supabase
@@ -1838,7 +1852,7 @@ export default async function handler(req: any, res: any) {
       // 2. ดึงข้อมูล Profile ของผู้กดปุ่มเพื่อตรวจสอบสิทธิ์
       const { data: profileLinked, error: linkErr } = await supabase
         .from('profiles')
-        .select('id, display_name, role, signature_url, email')
+        .select('id, display_name, role, signature_url, email, telegram_chat_id, extra_permissions')
         .eq('telegram_chat_id', String(userTelegramId))
         
         .maybeSingle();
@@ -1878,7 +1892,7 @@ export default async function handler(req: any, res: any) {
         const docId = params.get('doc_id') || params.get('id') || '';
         let teacherId = params.get('t_id') || '';
 
-        if (profileLinked.role !== 'director' && profileLinked.role !== 'admin') {
+        if (!hasExecutiveAuthority(profileLinked, settings)) {
           await answerCallbackQuery(botToken, callbackQuery.id, '❌ ขออภัยค่ะ ปุ่มนี้สำหรับผู้อำนวยการ/ผู้รักษาการเท่านั้นค่ะ 🌸', true);
           return res.status(200).json({ ok: true });
         }
@@ -1926,7 +1940,7 @@ export default async function handler(req: any, res: any) {
 
       if (action === 'start_assign') {
         const docId = params.get('id');
-        if (profileLinked.role !== 'director' && profileLinked.role !== 'admin') {
+        if (!hasExecutiveAuthority(profileLinked, settings)) {
           await answerCallbackQuery(botToken, callbackQuery.id, '❌ ขออภัยค่ะ ปุ่มนี้สำหรับผู้อำนวยการ/ผู้รักษาการเท่านั้นค่ะ 🌸', true);
           return res.status(200).json({ ok: true });
         }
@@ -2013,7 +2027,7 @@ export default async function handler(req: any, res: any) {
         await answerCallbackQuery(botToken, callbackQuery.id);
         const teacherId = params.get('t_id') || '';
 
-        if (profileLinked.role !== 'director' && profileLinked.role !== 'admin') {
+        if (!hasExecutiveAuthority(profileLinked, settings)) {
           await sendTelegramMessage(botToken, callbackChatId, '❌ ไม่มีสิทธิ์ดำเนินการค่ะ');
           return res.status(200).json({ ok: true });
         }
@@ -2060,7 +2074,7 @@ export default async function handler(req: any, res: any) {
         await answerCallbackQuery(botToken, callbackQuery.id);
         const insCode = params.get('ins') || '1';
 
-        if (profileLinked.role !== 'director' && profileLinked.role !== 'admin') {
+        if (!hasExecutiveAuthority(profileLinked, settings)) {
           await sendTelegramMessage(botToken, callbackChatId, '❌ ไม่มีสิทธิ์ดำเนินการค่ะ');
           return res.status(200).json({ ok: true });
         }
@@ -2248,22 +2262,27 @@ export default async function handler(req: any, res: any) {
           );
         }
 
-        // แจ้งเตือน ผอ. (หา ผอ. ของโรงเรียนนี้ที่มี telegram_chat_id)
-        const { data: directors } = await supabase
-          .from('profiles')
-          .select('telegram_chat_id')
-          .eq('role', 'director')
-          ;
-
-        if (directors) {
-          for (const dir of directors) {
-            if (dir.telegram_chat_id) {
-              await sendTelegramMessage(
-                botToken,
-                parseInt(dir.telegram_chat_id),
-                `👍 คุณครู <b>${teacherName}</b> กดรับทราบงานเรื่อง <b>"${docSubject}"</b> แล้วค่ะ`
-              );
-            }
+        // แจ้งเตือน ผอ. / รักษาการ ผอ. ของโรงเรียนนี้ที่มี telegram_chat_id
+        const directors = await fetchExecutiveRecipientProfiles(supabase, settings);
+        let sentExecAck = 0;
+        for (const dir of directors) {
+          if (dir.telegram_chat_id) {
+            await sendTelegramMessage(
+              botToken,
+              parseInt(dir.telegram_chat_id),
+              `👍 คุณครู <b>${teacherName}</b> กดรับทราบงานเรื่อง <b>"${docSubject}"</b> แล้วค่ะ`
+            );
+            sentExecAck++;
+          }
+        }
+        if (sentExecAck === 0 && !primaryGroupId) {
+          const proposalGroupIdStr = (settings?.telegram_group_id || '').split('|')[1]?.trim();
+          if (proposalGroupIdStr) {
+            await sendTelegramMessage(
+              botToken,
+              parseInt(proposalGroupIdStr),
+              `👍 คุณครู <b>${teacherName}</b> กดรับทราบงานเรื่อง <b>"${docSubject}"</b> แล้วค่ะ`
+            );
           }
         }
 
@@ -2311,8 +2330,8 @@ export default async function handler(req: any, res: any) {
 
       } else if (action === 'close') {
         const assignId = params.get('id');
-        if (profileLinked.role !== 'director' && profileLinked.role !== 'admin') {
-          await answerCallbackQuery(botToken, callbackQuery.id, '❌ สิทธิ์การปิดงานเป็นของผู้อำนวยการเท่านั้นค่ะ 🌸', true);
+        if (!hasExecutiveAuthority(profileLinked, settings)) {
+          await answerCallbackQuery(botToken, callbackQuery.id, '❌ สิทธิ์การปิดงานเป็นของผู้อำนวยการ/ผู้รักษาการฯ เท่านั้นค่ะ 🌸', true);
           return res.status(200).json({ ok: true });
         }
 
@@ -2598,8 +2617,8 @@ export default async function handler(req: any, res: any) {
 
       } else if (action === 'feedback') {
         const assignId = params.get('id');
-        if (profileLinked.role !== 'director' && profileLinked.role !== 'admin') {
-          await answerCallbackQuery(botToken, callbackQuery.id, '❌ สิทธิ์การสั่งเพิ่มเติมเป็นของผู้อำนวยการเท่านั้นค่ะ 🌸', true);
+        if (!hasExecutiveAuthority(profileLinked, settings)) {
+          await answerCallbackQuery(botToken, callbackQuery.id, '❌ สิทธิ์การสั่งเพิ่มเติมเป็นของผู้อำนวยการ/ผู้รักษาการฯ เท่านั้นค่ะ 🌸', true);
           return res.status(200).json({ ok: true });
         }
 
@@ -2652,8 +2671,8 @@ export default async function handler(req: any, res: any) {
         const type = params.get('type') || 'outgoing';
         const docId = params.get('id');
 
-        if (profileLinked.role !== 'director' && profileLinked.role !== 'admin') {
-          await answerCallbackQuery(botToken, callbackQuery.id, '❌ สิทธิ์การอนุมัติเป็นของผู้อำนวยการเท่านั้นค่ะ 🌸', true);
+        if (!hasExecutiveAuthority(profileLinked, settings)) {
+          await answerCallbackQuery(botToken, callbackQuery.id, '❌ สิทธิ์การอนุมัติเป็นของผู้อำนวยการ/ผู้รักษาการฯ เท่านั้นค่ะ 🌸', true);
           return res.status(200).json({ ok: true });
         }
 
@@ -2765,8 +2784,8 @@ export default async function handler(req: any, res: any) {
         const type = params.get('type') || 'outgoing';
         const docId = params.get('id');
 
-        if (profileLinked.role !== 'director' && profileLinked.role !== 'admin') {
-          await answerCallbackQuery(botToken, callbackQuery.id, '❌ สิทธิ์การปฏิเสธงานเป็นของผู้อำนวยการเท่านั้นค่ะ 🌸', true);
+        if (!hasExecutiveAuthority(profileLinked, settings)) {
+          await answerCallbackQuery(botToken, callbackQuery.id, '❌ สิทธิ์การปฏิเสธงานเป็นของผู้อำนวยการ/ผู้รักษาการฯ เท่านั้นค่ะ 🌸', true);
           return res.status(200).json({ ok: true });
         }
 
@@ -2924,9 +2943,10 @@ export default async function handler(req: any, res: any) {
 
     // --- 5. ตอบกลับข้อความทั่วไป ---
     // ตรวจสอบว่าแชทไอดีนี้ผูกบัญชีไว้กับโรงเรียนนี้แล้วหรือยัง (รองรับ Self-Healing Auto-Linking)
+    const profileSelectCols = 'id, display_name, role, email, telegram_chat_id, signature_url, extra_permissions, status';
     let { data: profileLinked, error: linkErr } = await supabase
       .from('profiles')
-      .select('id, display_name, role, email, telegram_chat_id')
+      .select(profileSelectCols)
       .eq('telegram_chat_id', String(userTelegramId))
       .maybeSingle();
 
@@ -2934,7 +2954,7 @@ export default async function handler(req: any, res: any) {
     if (!profileLinked && chatId) {
       const { data: byChatId } = await supabase
         .from('profiles')
-        .select('id, display_name, role, email, telegram_chat_id')
+        .select(profileSelectCols)
         .eq('telegram_chat_id', String(chatId))
         .maybeSingle();
       if (byChatId) {
@@ -2956,7 +2976,7 @@ export default async function handler(req: any, res: any) {
       if (teacherMatched?.email) {
         const { data: profByEmail } = await supabase
           .from('profiles')
-          .select('id, display_name, role, email, telegram_chat_id')
+          .select(profileSelectCols)
           .eq('email', teacherMatched.email.toLowerCase().trim())
           .maybeSingle();
         if (profByEmail) {
@@ -2975,7 +2995,7 @@ export default async function handler(req: any, res: any) {
 
       const { data: allProfiles } = await supabase
         .from('profiles')
-        .select('id, display_name, role, email, telegram_chat_id');
+        .select(profileSelectCols);
 
       if (allProfiles && allProfiles.length > 0) {
         for (const p of allProfiles) {
@@ -3000,7 +3020,7 @@ export default async function handler(req: any, res: any) {
         }
       }
 
-      // ตรวจสอบกับชื่อ ผอ. ใน settings เพิ่มเติม
+      // ตรวจสอบกับชื่อผู้มีอำนาจลงนามใน settings เฉพาะเมื่อมีโปรไฟล์ ผอ. หรือ ครูรักษาการฯ ชัดเจน (ห้าม fallback ไป allProfiles[0])
       if (!profileLinked && settings?.director_name) {
         const dirName = settings.director_name.toLowerCase().trim();
         const isMatchedDir = 
@@ -3009,9 +3029,9 @@ export default async function handler(req: any, res: any) {
           (senderFullName.length >= 3 && (dirName.includes(senderFullName) || senderFullName.includes(dirName)));
 
         if (isMatchedDir) {
-          const dirProfile = allProfiles?.find((p: any) => p.role === 'director') || allProfiles?.[0];
+          const dirProfile = allProfiles?.find((p: any) => isExecutiveRecipient(p, settings));
           if (dirProfile) {
-            console.log(`[TELEGRAM SELF-HEALING] Auto-linking director via settings.director_name to Telegram ID ${userTelegramId}`);
+            console.log(`[TELEGRAM SELF-HEALING] Auto-linking executive via settings.director_name to Telegram ID ${userTelegramId}`);
             profileLinked = dirProfile;
             await supabase.from('profiles').update({ telegram_chat_id: String(userTelegramId) }).eq('id', dirProfile.id);
           }
@@ -3118,11 +3138,8 @@ export default async function handler(req: any, res: any) {
           `✅ บันทึกคำรายงานผลและส่งมอบงานเรื่อง <b>"${assign.incoming_docs?.subject}"</b> เสนอผู้อำนวยการเรียบร้อยแล้วค่ะ${attachInfo} ขอบคุณมากนะคะคุณครู 🌸`
         );
 
-        // ค้นหา ผอ. โรงเรียนเพื่อส่งรายงาน
-        const { data: directors } = await supabase
-          .from('profiles')
-          .select('telegram_chat_id')
-          .eq('role', 'director');
+        // ค้นหา ผอ. / รักษาการ ผอ. โรงเรียนเพื่อส่งรายงาน
+        const directors = await fetchExecutiveRecipientProfiles(supabase, settings);
 
         const docSubject = assign.incoming_docs?.subject || 'งานที่มอบหมาย';
         const teacherName = profileLinked.display_name || 'คุณครู';
@@ -3144,16 +3161,24 @@ export default async function handler(req: any, res: any) {
           ]
         };
 
-        if (directors) {
-          for (const dir of directors) {
-            if (dir.telegram_chat_id) {
-              await sendTelegramMessage(
-                botToken,
-                parseInt(dir.telegram_chat_id),
-                dirMessage,
-                dirReplyMarkup
-              );
-            }
+        let sentReportCount = 0;
+        for (const dir of directors) {
+          if (dir.telegram_chat_id) {
+            await sendTelegramMessage(
+              botToken,
+              parseInt(dir.telegram_chat_id),
+              dirMessage,
+              dirReplyMarkup
+            );
+            sentReportCount++;
+          }
+        }
+        if (sentReportCount === 0) {
+          const fallbackGroupStr = (settings?.telegram_group_id || '').split('|')[1]?.trim() || (settings?.telegram_group_id || '').split('|')[0]?.trim();
+          if (fallbackGroupStr) {
+            await sendTelegramMessage(botToken, parseInt(fallbackGroupStr), dirMessage, dirReplyMarkup);
+          } else {
+            console.warn('[TELEGRAM WEBHOOK] No executive chat_id or group_id to deliver report notification');
           }
         }
         return res.status(200).json({ ok: true });
@@ -3324,8 +3349,8 @@ export default async function handler(req: any, res: any) {
     );
 
     if (isPendingDocsCmd) {
-      if (profileLinked.role !== 'director' && profileLinked.role !== 'admin') {
-        await sendTelegramMessage(botToken, chatId, '❌ ขออภัยค่ะ คำสั่งดูหนังสือรอเกษียณสงวนสิทธิ์เฉพาะผู้อำนวยการและผู้ดูแลระบบเท่านั้นค่ะ 🌸');
+      if (!hasExecutiveAuthority(profileLinked, settings)) {
+        await sendTelegramMessage(botToken, chatId, '❌ ขออภัยค่ะ คำสั่งดูหนังสือรอเกษียณสงวนสิทธิ์เฉพาะผู้อำนวยการ ผู้รักษาการฯ และผู้ดูแลระบบเท่านั้นค่ะ 🌸');
         return res.status(200).json({ ok: true });
       }
 
@@ -3517,8 +3542,8 @@ export default async function handler(req: any, res: any) {
     );
 
     if (isOverviewCmd) {
-      if (profileLinked.role !== 'director' && profileLinked.role !== 'admin') {
-        await sendTelegramMessage(botToken, chatId, '❌ ขออภัยค่ะ คำสั่งนี้สำหรับผู้อำนวยการและผู้ดูแลระบบเท่านั้นค่ะ 🌸');
+      if (!hasExecutiveAuthority(profileLinked, settings)) {
+        await sendTelegramMessage(botToken, chatId, '❌ ขออภัยค่ะ คำสั่งนี้สำหรับผู้อำนวยการ ผู้รักษาการฯ และผู้ดูแลระบบเท่านั้นค่ะ 🌸');
         return res.status(200).json({ ok: true });
       }
 
@@ -4297,7 +4322,7 @@ export default async function handler(req: any, res: any) {
       }
 
       // 2. Smart Data Fetch — ดึงข้อมูลจริงจากฐานข้อมูลตามหมวดคำถาม
-      const contextData = await smartFetchContext(cleanedText, currentYear, supabase, undefined, profileLinked);
+      const contextData = await smartFetchContext(cleanedText, currentYear, supabase, undefined, profileLinked, settings);
       console.log(`[TELEGRAM WEBHOOK] Context Data size: ${contextData.length} chars`);
 
       // 3. นับจำนวนบุคลากร
@@ -4336,7 +4361,7 @@ export default async function handler(req: any, res: any) {
 
 ข้อมูลคุณครูผู้คุยกับคุณ:
 - ชื่อ: ${profileLinked.display_name}
-- บทบาท: ${profileLinked.role === 'director' ? 'ผู้อำนวยการโรงเรียน' : profileLinked.role === 'admin' ? 'ผู้ดูแลระบบ (Admin)' : 'คุณครูผู้ปฏิบัติงาน'}
+- บทบาท: ${isActingDirectorProfile(profileLinked, settings) ? 'ครูผู้รักษาการในตำแหน่งผู้อำนวยการโรงเรียน' : profileLinked.role === 'director' ? 'ผู้อำนวยการโรงเรียน' : profileLinked.role === 'admin' ? 'ผู้ดูแลระบบ (Admin)' : 'คุณครูผู้ปฏิบัติงาน'}
 - จำนวนบุคลากรในระบบ: ${staffCount || 0} คน`;
 
         const userPrompt = `${chatHistoryContext ? `ประวัติการสนทนาล่าสุดในห้องแชทนี้:\n${chatHistoryContext}\n\n` : ''}ข้อมูลฐานข้อมูลโรงเรียน: ${contextData || 'ไม่พบข้อมูลที่เกี่ยวข้องในฐานข้อมูล'}\nปีการศึกษา: ${currentYear}\nคำถามของคุณครู: "${cleanedText}"\nกรุณาตอบในแท็ก <ans> ให้ชบาหน่อยนะคะ`;
@@ -4381,7 +4406,7 @@ export default async function handler(req: any, res: any) {
               .join('\n')
               .trim();
 
-            const replyMarkup = buildReplyMarkupFromContext(contextData, cleanedText, profileLinked);
+            const replyMarkup = buildReplyMarkupFromContext(contextData, cleanedText, profileLinked, settings);
 
             if (finalAnswer) {
               await sendTelegramMessage(botToken, chatId, finalAnswer, replyMarkup);
@@ -4407,7 +4432,7 @@ export default async function handler(req: any, res: any) {
             }
           } else if (contextData) {
             // Fallback: หาก AI ล่ม หรือไม่มีคำตอบจาก Gemini → แปลงเป็นข้อความภาษาไทยสวยงาม ไม่ส่ง JSON ดิบ
-            const replyMarkup = buildReplyMarkupFromContext(contextData, cleanedText, profileLinked);
+            const replyMarkup = buildReplyMarkupFromContext(contextData, cleanedText, profileLinked, settings);
             const humanFormatted = formatContextDataForHumans(contextData);
             const fallbackMsg = `📊 <b>ข้อมูลจากฐานข้อมูลโรงเรียน:</b>\n\n${humanFormatted.substring(0, 3800)}`;
             await sendTelegramMessage(botToken, chatId, fallbackMsg, replyMarkup);
@@ -4416,7 +4441,7 @@ export default async function handler(req: any, res: any) {
           }
         } else if (contextData) {
           // --- โหมดไม่มี API Key แต่มีข้อมูลจาก DB ---
-          const replyMarkup = buildReplyMarkupFromContext(contextData, cleanedText, profileLinked);
+          const replyMarkup = buildReplyMarkupFromContext(contextData, cleanedText, profileLinked, settings);
           const humanFormatted = formatContextDataForHumans(contextData);
           const fallbackMsg = `📊 <b>ข้อมูลจากฐานข้อมูลโรงเรียน:</b>\n\n${humanFormatted.substring(0, 3800)}`;
           await sendTelegramMessage(botToken, chatId, fallbackMsg, replyMarkup);

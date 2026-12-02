@@ -6,6 +6,12 @@ import { ProcurementWizard } from './procurement/ProcurementWizard';
 import { ProcurementCaseDetail } from './procurement/ProcurementCaseDetail';
 import { AssetSuppliesRegistry } from './procurement/AssetSuppliesRegistry';
 import { ProcurementDocGenerator, type ProcurementDocData } from '../services/procurementDocGenerator';
+import {
+  fetchExecutiveSettingsAndActingProfile,
+  formatPositionHtmlLines,
+  resolveExecutiveSigner,
+} from '../lib/directorIdentity';
+import type { ExecutiveProfileLike } from '../lib/directorIdentity';
 
 // ==========================================
 // ข้อมูลจำลองสำหรับทดสอบโหมดออฟไลน์ (Offline Mode)
@@ -202,7 +208,7 @@ const INITIAL_DEMO_CASES = [
 ];
 
 export default function Procurement() {
-  const { user } = useAuth();
+  const { user, profile } = useAuth();
   const [view, setView] = useState<'dashboard' | 'wizard' | 'detail' | 'registry'>('dashboard');
   const [loading, setLoading] = useState<boolean>(true);
 
@@ -221,6 +227,7 @@ export default function Procurement() {
     department: 'งานบริหารทั่วไปและพัสดุ',
     director_name: 'นายไพโรจน์ มากแก้ว'
   });
+  const [actingProfile, setActingProfile] = useState<ExecutiveProfileLike | null>(null);
 
   // Filter & Search State
   const [selectedGate, setSelectedGate] = useState<number | null>(null);
@@ -234,15 +241,16 @@ export default function Procurement() {
   async function fetchInitialData() {
     setLoading(true);
     try {
-      const [teachRes, budRes, setRes] = await Promise.all([
+      const [teachRes, budRes, execRes] = await Promise.all([
         supabase.from('teachers').select('*').order('first_name'),
         supabase.from('budget_allocations').select('*'),
-        supabase.from('settings').select('*').limit(1).maybeSingle()
+        fetchExecutiveSettingsAndActingProfile(supabase)
       ]);
 
       if (teachRes.data && teachRes.data.length > 0) setTeachers(teachRes.data);
       if (budRes.data && budRes.data.length > 0) setBudgets(budRes.data);
-      if (setRes.data) setSettings(setRes.data);
+      if (execRes.settings) setSettings(execRes.settings);
+      if (execRes.actingProfile) setActingProfile(execRes.actingProfile);
 
       await fetchCases();
     } catch (err) {
@@ -539,9 +547,9 @@ export default function Procurement() {
       officer_position: officer?.position || 'เจ้าหน้าที่',
       head_officer_name: headOfficer ? `${headOfficer.first_name} ${headOfficer.last_name}` : 'หัวหน้าเจ้าหน้าที่',
       head_officer_position: headOfficer?.position || 'หัวหน้าเจ้าหน้าที่',
-      director_name: settings?.director_name || 'ผู้อำนวยการโรงเรียน',
-      director_position: `ผู้อำนวยการ${settings?.school_name || 'โรงเรียนบ้านควนโคกยา'}`,
-      director_signature_url: includeSignatures ? settings?.director_signature_url : undefined,
+      director_name: resolveExecutiveSigner({ settings, actorProfile: profile, actingProfile }).name,
+      director_position: formatPositionHtmlLines(resolveExecutiveSigner({ settings, actorProfile: profile, actingProfile }).position),
+      director_signature_url: includeSignatures ? resolveExecutiveSigner({ settings, actorProfile: profile, actingProfile }).signatureUrl : undefined,
       school_stamp_url: includeSignatures ? settings?.school_logo_url : undefined,
       include_signatures: includeSignatures,
       vendor_info: c.vendor_info || { name: 'ผู้ขาย' },

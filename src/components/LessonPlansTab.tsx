@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { supabase } from '../lib/supabase';
 import { useAuth } from '../contexts/AuthContext';
+import { hasExecutiveAuthority } from '../lib/directorIdentity';
 import { uploadToSupabase } from '../lib/storage';
 import { 
   FileText, 
@@ -62,7 +63,7 @@ export default function LessonPlansTab() {
   
   // Roles detection
   const isAdmin = profile?.role === 'admin';
-  const isDirector = profile?.role === 'director' || isAdmin;
+  const isDirector = hasExecutiveAuthority(profile);
   const isAcademic = profile?.extra_permissions?.access_academic || isDirector;
   const isTeacher = profile?.role === 'teacher' || isAdmin;
 

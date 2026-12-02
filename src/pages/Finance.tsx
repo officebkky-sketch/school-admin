@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import { supabase } from '../lib/supabase';
 import { useAuth } from '../contexts/AuthContext';
+import { hasExecutiveAuthority } from '../lib/directorIdentity';
 import { 
   Plus, 
   Loader2, 
@@ -58,7 +59,7 @@ export default function Finance() {
     }
   }
 
-  const isDirector = profile?.role === 'director' || profile?.role === 'admin';
+  const isDirector = hasExecutiveAuthority(profile);
 
   return (
     <div className="space-y-8">

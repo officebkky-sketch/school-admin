@@ -1,4 +1,5 @@
 import { supabase, getActiveSchoolProfile } from './supabase';
+import { fetchExecutiveRecipientProfiles, fetchExecutiveSettingsAndActingProfile } from './directorIdentity';
 
 /**
  * ฟังก์ชันสำหรับแปลงอักขระพิเศษ HTML เพื่อป้องกัน Error ใน Telegram HTML parse_mode
@@ -75,17 +76,18 @@ export async function sendTelegramNotification(
     }
 
     if (!targetId) {
-      // หากไม่ได้ตั้งค่ากลุ่มกลาง ลองตรวจสอบว่า ผอ. (director) ผูก Telegram ส่วนบุคคลไว้หรือยัง
-      const { data: director } = await supabase
-        .from('profiles')
-        .select('telegram_chat_id')
-        .eq('role', 'director')
-        .not('telegram_chat_id', 'is', null)
-        .maybeSingle();
-
-      if (director?.telegram_chat_id) {
-        targetId = director.telegram_chat_id;
-        console.log('[TELEGRAM NOTIFY] No group ID found, falling back to Director personal chat:', targetId);
+      // หากไม่ได้ตั้งค่ากลุ่มกลาง ลองตรวจสอบว่า ผอ. หรือ ครูรักษาการฯ ผูก Telegram ส่วนบุคคลไว้หรือยัง
+      const { settings: execSettings, actingProfile } = await fetchExecutiveSettingsAndActingProfile(supabase);
+      if (actingProfile?.telegram_chat_id) {
+        targetId = actingProfile.telegram_chat_id;
+        console.log('[TELEGRAM NOTIFY] No group ID found, falling back to Acting Director personal chat:', targetId);
+      } else {
+        const recipients = await fetchExecutiveRecipientProfiles(supabase, execSettings);
+        const dirWithChat = recipients.find(r => r.telegram_chat_id);
+        if (dirWithChat?.telegram_chat_id) {
+          targetId = dirWithChat.telegram_chat_id;
+          console.log('[TELEGRAM NOTIFY] No group ID found, falling back to Executive personal chat:', targetId);
+        }
       }
     }
 
