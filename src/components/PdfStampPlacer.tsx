@@ -510,8 +510,13 @@ export default function PdfStampPlacer({
                         )}
                         <div className="text-center text-[8px]">({directorPreview.signer})</div>
                         {directorPreview.position && (
-                          <div className="text-center text-[7px] whitespace-pre-line leading-tight break-words">{directorPreview.position}</div>
+                          <div className="text-center text-[6.5px] leading-tight space-y-0.5">
+                            {directorPreview.position.split(/\r?\n/).map((line, idx) => (
+                              <div key={idx} className="whitespace-nowrap truncate">{line.trim()}</div>
+                            ))}
+                          </div>
                         )}
+                        <div className="text-center text-[7px]">วันที่: {toThaiNumerals(formatThaiDate(directorPreview.date))}</div>
                       </div>
                     )}
 

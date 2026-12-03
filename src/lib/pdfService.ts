@@ -280,11 +280,23 @@ async function drawDirectorStampOnDoc(
     cursorFromTop += lineStep;
   }
 
+  const sigCenterX = visLeft + boxW / 2;
+  const clampCenteredX = (lineWidth: number) =>
+    Math.max(10, Math.min(vis.visW - lineWidth - 10, sigCenterX - lineWidth / 2));
+
+  const dotsText = '(ลงชื่อ) ........................................';
+  const dotsPrefix = '(ลงชื่อ) ';
+  const dotsWidth = customFont.widthOfTextAtSize(dotsText, fSize);
+  const dotsPrefixWidth = customFont.widthOfTextAtSize(dotsPrefix, fSize);
+  const dotsStartX = clampCenteredX(dotsWidth);
+
   cursorFromTop += 32;
   const sigImg = await embedSignatureImage(pdfDoc, directorData.signatureUrl);
   if (sigImg) {
     const sigDims = sigImg.scaleToFit(Math.min(115, boxW * 0.62), 36);
-    const imgPt = toPdfPoint(visLeft + Math.max(14, boxW * 0.22), cursorFromTop - 2);
+    const dottedLineCenterX = dotsStartX + dotsPrefixWidth + (dotsWidth - dotsPrefixWidth) / 2;
+    const sigX = Math.max(10, Math.min(vis.visW - sigDims.width - 10, dottedLineCenterX - sigDims.width / 2));
+    const imgPt = toPdfPoint(sigX, cursorFromTop - 2);
     targetPage.drawImage(sigImg, {
       x: imgPt.x,
       y: imgPt.y,
@@ -294,8 +306,8 @@ async function drawDirectorStampOnDoc(
     });
   }
 
-  const dotsPt = toPdfPoint(visLeft, cursorFromTop);
-  targetPage.drawText('(ลงชื่อ) ........................................', {
+  const dotsPt = toPdfPoint(dotsStartX, cursorFromTop);
+  targetPage.drawText(dotsText, {
     x: dotsPt.x,
     y: dotsPt.y,
     size: fSize,
@@ -305,8 +317,10 @@ async function drawDirectorStampOnDoc(
   });
 
   cursorFromTop += lineStep;
-  const namePt = toPdfPoint(visLeft + Math.max(8, boxW * 0.08), cursorFromTop);
-  targetPage.drawText(`(${directorData.signer})`, {
+  const nameText = `(${directorData.signer})`;
+  const nameWidth = customFont.widthOfTextAtSize(nameText, fSize);
+  const namePt = toPdfPoint(clampCenteredX(nameWidth), cursorFromTop);
+  targetPage.drawText(nameText, {
     x: namePt.x,
     y: namePt.y,
     size: fSize,
@@ -316,17 +330,29 @@ async function drawDirectorStampOnDoc(
   });
 
   if (directorData.position) {
-    const isMultiOrLong = directorData.position.includes('\n') || directorData.position.length > 34;
-    const posFontSize = isMultiOrLong ? Math.max(10.5, fSize - 1.5) : fSize;
-    const posLineStep = posFontSize + 2.5;
     const rawSegments = directorData.position.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+    const isMultiOrLong = rawSegments.length > 1 || directorData.position.length > 34;
+    const maxAllowedPosW = Math.min(vis.visW - 20, Math.max(boxW + 32, 195));
+    let posFontSize = isMultiOrLong ? Math.max(10.5, fSize - 2) : fSize;
+    while (
+      posFontSize > 10 &&
+      rawSegments.some(seg => customFont.widthOfTextAtSize(seg, posFontSize) > maxAllowedPosW)
+    ) {
+      posFontSize -= 0.5;
+    }
+    const posLineStep = posFontSize + 2.5;
     const wrappedPosLines: string[] = [];
     for (const seg of rawSegments) {
-      wrappedPosLines.push(...wrapThaiText(seg, Math.max(110, boxW - 2), customFont, posFontSize));
+      if (customFont.widthOfTextAtSize(seg, posFontSize) <= maxAllowedPosW) {
+        wrappedPosLines.push(seg);
+      } else {
+        wrappedPosLines.push(...wrapThaiText(seg, maxAllowedPosW, customFont, posFontSize));
+      }
     }
     for (const posLine of wrappedPosLines) {
       cursorFromTop += posLineStep;
-      const posPt = toPdfPoint(visLeft, cursorFromTop);
+      const lineWidth = customFont.widthOfTextAtSize(posLine, posFontSize);
+      const posPt = toPdfPoint(clampCenteredX(lineWidth), cursorFromTop);
       targetPage.drawText(posLine, {
         x: posPt.x,
         y: posPt.y,
@@ -339,8 +365,10 @@ async function drawDirectorStampOnDoc(
   }
 
   cursorFromTop += lineStep;
-  const datePt = toPdfPoint(visLeft + Math.max(8, boxW * 0.08), cursorFromTop);
-  targetPage.drawText(`วันที่: ${toThaiNumerals(formatThaiDate(directorData.date))}`, {
+  const dateText = `วันที่: ${toThaiNumerals(formatThaiDate(directorData.date))}`;
+  const dateWidth = customFont.widthOfTextAtSize(dateText, fSize);
+  const datePt = toPdfPoint(clampCenteredX(dateWidth), cursorFromTop);
+  targetPage.drawText(dateText, {
     x: datePt.x,
     y: datePt.y,
     size: fSize,
