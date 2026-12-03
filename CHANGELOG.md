@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.4.3] - 2026-12-03
+### Fixed
+- **แก้ไขตัวอักษรภาษาไทยในพรีวิว PDF เป็นสี่เหลี่ยม/เพี้ยนบนแอป Desktop Electron (`src/components/PdfStampPlacer.tsx`, `public/pdfjs/`)**:
+  - คัดลอกชุด `cmaps`, `standard_fonts` และ `wasm` ของ `pdfjs-dist` ไว้ใน `public/pdfjs/` เพื่อรองรับการทำงานแบบออฟไลน์ใน `app.asar`
+  - ตั้งค่า `disableFontFace: true` และ `useSystemFonts: false` เฉพาะเมื่อรันบน Desktop Electron เพื่อวาดเส้นเวกเตอร์ตัวอักษรจากฟอนต์ที่ฝังใน PDF โดยตรง ป้องกันไม่ให้ Electron ตกไปใช้ฟอนต์ระบบจนสระ/วรรณยุกต์ไทยเพี้ยนเป็นกล่องสี่เหลี่ยม
+
 ## [1.4.2] - 2026-12-03
 ### Fixed
 - **จัดกึ่งกลางและพอดีบรรทัดเดียวสำหรับตราประทับเกษียณผู้บริหาร/รักษาการฯ (`src/lib/pdfService.ts`, `src/components/PdfStampPlacer.tsx`)**:

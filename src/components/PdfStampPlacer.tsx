@@ -131,7 +131,22 @@ export default function PdfStampPlacer({
           return;
         }
 
-        const task = pdfjsLib.getDocument({ data: new Uint8Array(buffer) });
+        const isElectronRuntime =
+          typeof window !== 'undefined' &&
+          (window.location?.protocol === 'file:' ||
+            navigator.userAgent.includes('Electron') ||
+            Boolean((window as unknown as { process?: { versions?: { electron?: string } } }).process?.versions?.electron));
+
+        const task = pdfjsLib.getDocument({
+          data: new Uint8Array(buffer),
+          cMapUrl: './pdfjs/cmaps/',
+          cMapPacked: true,
+          standardFontDataUrl: './pdfjs/standard_fonts/',
+          wasmUrl: './pdfjs/wasm/',
+          // Bypass Electron FontFace/DirectWrite fallback so embedded Thai PDF fonts (e.g. THSarabunIT9) render crisp vector paths instead of tofu boxes
+          disableFontFace: isElectronRuntime,
+          useSystemFonts: !isElectronRuntime,
+        });
         loadedDoc = (await task.promise) as unknown as PdfDocumentProxyLike;
         if (cancelled) {
           loadedDoc.destroy?.();
