@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.4.4] - 2026-12-03
+### Fixed
+- **แก้ไขสาเหตุรากเหง้าตัวอักษรไทยใน PDF บน Desktop เป็น `▯` และเลขอารบิก (`src/components/PdfStampPlacer.tsx`, `src/lib/aiService.ts`)**:
+  - ตรวจพบใน Electron 41.5.0 Console ว่า `pdfjs-dist@5.7.284` build มาตรฐานเรียกใช้ `Math.sumPrecise(...)` ระหว่างซ่อมตารางฟอนต์ TrueType (`checkAndRepair`) แล้วเกิด `TypeError: Math.sumPrecise is not a function` ทำให้ Electron โยนฟอนต์ฝังทั้งหมด (`CIDFont+F1`, `CIDFont+F2`, `THSarabunPSK`) ทิ้งเป็น `missingFile: true` และตกไปใช้ฟอนต์ระบบ Windows
+  - สลับมาใช้ `pdfjs-dist/legacy/build/pdf.mjs` และ `pdfjs-dist/legacy/build/pdf.worker.mjs?url` (ที่มี Polyfill `Math.sumPrecise` ในตัว) พร้อมตั้งค่า `disableFontFace: false` และ `useSystemFonts: true` ทดสอบใน Electron 41.5.0 แล้วแสดงผลเลขไทยและสระ/วรรณยุกต์คมชัด 100%
+
 ## [1.4.3] - 2026-12-03
 ### Fixed
 - **แก้ไขตัวอักษรภาษาไทยในพรีวิว PDF เป็นสี่เหลี่ยม/เพี้ยนบนแอป Desktop Electron (`src/components/PdfStampPlacer.tsx`, `public/pdfjs/`)**:

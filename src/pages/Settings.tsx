@@ -1407,7 +1407,7 @@ CREATE TABLE IF NOT EXISTS orders (
             <div className="flex items-center gap-2">
               <span className="text-xs font-bold text-slate-400 uppercase tracking-widest">เวอร์ชันปัจจุบัน:</span>
               <span className="px-4 py-1.5 bg-blue-100 text-blue-700 font-black rounded-full text-xs">
-                {import.meta.env.VITE_APP_VERSION || '1.4.3'}
+                {import.meta.env.VITE_APP_VERSION || '1.4.4'}
               </span>
             </div>
           </div>
@@ -1417,6 +1417,17 @@ CREATE TABLE IF NOT EXISTS orders (
             <div className="space-y-3 pl-4">
               <div className="relative pl-6 border-l border-slate-200 pb-2">
                 <div className="absolute -left-[5px] top-1.5 w-2 h-2 rounded-full bg-brand-primary animate-pulse"></div>
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-bold text-slate-800">v1.4.4 (Electron Legacy PDF.js Polyfill — Fix Math.sumPrecise Font Fallback)</span>
+                  <span className="text-[9px] font-bold text-slate-400 uppercase tracking-widest">(3 ธ.ค. 2569)</span>
+                </div>
+                <ul className="list-disc list-inside text-xs text-slate-500 mt-1 space-y-1">
+                  <li><strong>แก้ปัญหาตัวอักษรไทยใน PDF บน Desktop เป็นกล่องสี่เหลี่ยม (<code>▯</code>) และเลขไทยกลายเป็นอารบิกถาวร</strong>: เปลี่ยนมาใช้ <code>pdfjs-dist/legacy/build</code> (มี Polyfill สำหรับ <code>Math.sumPrecise</code> ใน Electron 41 V8) ร่วมกับ <code>disableFontFace: false</code> และ <code>useSystemFonts: true</code> ทำให้ฟอนต์ฝังใน PDF ราชการ (<code>CIDFont+F1</code>/<code>THSarabun</code>) แสดงผลคมชัด 100% บน Desktop เหมือนหน้าเว็บ</li>
+                </ul>
+              </div>
+
+              <div className="relative pl-6 border-l border-slate-200 pb-2">
+                <div className="absolute -left-[5px] top-1.5 w-2 h-2 rounded-full bg-slate-300"></div>
                 <div className="flex items-center gap-2">
                   <span className="text-xs font-bold text-slate-800">v1.4.3 (Desktop Electron Thai PDF Font Fix)</span>
                   <span className="text-[9px] font-bold text-slate-400 uppercase tracking-widest">(3 ธ.ค. 2569)</span>

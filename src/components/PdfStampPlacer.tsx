@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
-import * as pdfjsLib from 'pdfjs-dist';
-import pdfjsWorker from 'pdfjs-dist/build/pdf.worker.mjs?url';
+import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
+import pdfjsWorker from 'pdfjs-dist/legacy/build/pdf.worker.mjs?url';
 import type { DocumentStampPlacements, StampPlacement } from '../lib/pdfService';
 import { formatThaiDate, getDefaultStampPlacements, toThaiNumerals } from '../lib/pdfService';
 import {
@@ -131,21 +131,14 @@ export default function PdfStampPlacer({
           return;
         }
 
-        const isElectronRuntime =
-          typeof window !== 'undefined' &&
-          (window.location?.protocol === 'file:' ||
-            navigator.userAgent.includes('Electron') ||
-            Boolean((window as unknown as { process?: { versions?: { electron?: string } } }).process?.versions?.electron));
-
         const task = pdfjsLib.getDocument({
           data: new Uint8Array(buffer),
           cMapUrl: './pdfjs/cmaps/',
           cMapPacked: true,
           standardFontDataUrl: './pdfjs/standard_fonts/',
           wasmUrl: './pdfjs/wasm/',
-          // Bypass Electron FontFace/DirectWrite fallback so embedded Thai PDF fonts (e.g. THSarabunIT9) render crisp vector paths instead of tofu boxes
-          disableFontFace: isElectronRuntime,
-          useSystemFonts: !isElectronRuntime,
+          disableFontFace: false,
+          useSystemFonts: true,
         });
         loadedDoc = (await task.promise) as unknown as PdfDocumentProxyLike;
         if (cancelled) {
