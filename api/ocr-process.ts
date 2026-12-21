@@ -54,17 +54,20 @@ async function callGemini(
   apiKey: string, 
   inlineImageData?: { mimeType: string, data: string }
 ): Promise<string> {
-  // รองรับโมเดลทางการของ Google Gemini ล่าสุดตามลำดับความสามารถและความเร็ว
+  // รองรับโมเดลทางการของ Google Gemini ตามลำดับความเร็วและเวอร์ชันที่ Active จริง
   const models = [
-    "gemini-3.5-flash",
-    "gemini-2.5-flash",
-    "gemini-2.0-flash",
+    "gemini-3.1-flash-lite",
     "gemini-3.5-flash-lite",
-    "gemini-2.5-flash-lite",
-    "gemini-flash-lite-latest"
+    "gemini-3.8-flash",
+    "gemini-3.7-flash",
+    "gemini-3.5-flash",
+    "gemini-2.5-flash"
   ];
   
   for (const model of models) {
+    // กำหนด Timeout 10 วินาทีต่อคำขอ เพื่อไม่ให้ Serverless Function ค้าง
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 10000);
     try {
       const parts: any[] = [];
       if (inlineImageData) {
@@ -77,9 +80,14 @@ async function callGemini(
       }
       parts.push({ text: user });
 
-      // กำหนด Timeout 8 วินาทีต่อคำขอ เพื่อไม่ให้ Serverless Function ค้าง
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 8000);
+      const generationConfig: any = {
+        temperature: 0.1,
+        maxOutputTokens: 2500,
+        responseMimeType: "application/json"
+      };
+      if (model.startsWith('gemini-2.5')) {
+        generationConfig.thinkingConfig = { thinkingBudget: 0 };
+      }
 
       const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`, {
         method: 'POST',
@@ -88,15 +96,9 @@ async function callGemini(
         body: JSON.stringify({
           systemInstruction: { parts: [{ text: system }] },
           contents: [{ parts }],
-          generationConfig: { 
-            temperature: 0.1, 
-            maxOutputTokens: 2500,
-            responseMimeType: "application/json"
-          }
+          generationConfig
         })
       });
-
-      clearTimeout(timeoutId);
 
       if (res.ok) {
         const data = await res.json() as any;
@@ -105,6 +107,8 @@ async function callGemini(
       }
     } catch (e) {
       console.warn(`[OCR PROCESS] Gemini error on model ${model}:`, e);
+    } finally {
+      clearTimeout(timeoutId);
     }
   }
   return "";

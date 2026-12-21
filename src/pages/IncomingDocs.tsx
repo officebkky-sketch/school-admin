@@ -983,7 +983,7 @@ export default function IncomingDocs() {
         .limit(1)
         .maybeSingle();
       const rawApiKey = sets?.ai_cowork_api_key || sets?.gemini_api_key || '';
-      const apiKey = rawApiKey.split(',')[0]?.trim();
+      const apiKey = rawApiKey.trim();
       if (!apiKey) {
         console.warn('ยังไม่ได้ระบุ Gemini API Key ในการตั้งค่าระบบ');
         return;

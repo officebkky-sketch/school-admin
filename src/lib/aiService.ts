@@ -266,14 +266,14 @@ export async function extractProjectsFromKnowledge(apiKey: string, academicYear:
   }
 }
 
-export async function extractTextFromPdf(pdfBuffer: ArrayBuffer): Promise<string> {
+export async function extractTextFromPdf(pdfBuffer: ArrayBuffer, maxPages: number = 5): Promise<string> {
   try {
     const bufferCopy = pdfBuffer.slice(0);
     const loadingTask = pdfjsLib.getDocument({ data: bufferCopy });
     const pdf = await loadingTask.promise;
     let fullText = '';
 
-    const numPages = Math.min(pdf.numPages, 5);
+    const numPages = Math.min(pdf.numPages, maxPages);
     for (let i = 1; i <= numPages; i++) {
       const page = await pdf.getPage(i);
       const textContent = await page.getTextContent();
@@ -290,6 +290,42 @@ export async function extractTextFromPdf(pdfBuffer: ArrayBuffer): Promise<string
   }
 }
 
+/**
+ * แปลงหน้าแรกๆ ของ PDF สแกนเป็น JPEG base64 เพื่อประหยัดโทเคนและเร่งความเร็วแทนการส่ง PDF ทั้งเล่ม
+ */
+async function renderPdfFirstPagesToJpeg(
+  pdfBuffer: ArrayBuffer,
+  maxPages: number = 2
+): Promise<{ mimeType: string; dataList: string[] }> {
+  try {
+    const bufferCopy = pdfBuffer.slice(0);
+    const loadingTask = pdfjsLib.getDocument({ data: bufferCopy });
+    const pdf = await loadingTask.promise;
+    const numPages = Math.min(pdf.numPages, maxPages);
+    const dataList: string[] = [];
+
+    for (let i = 1; i <= numPages; i++) {
+      const page = await pdf.getPage(i);
+      const viewport = page.getViewport({ scale: 1.25 });
+      const canvas = document.createElement('canvas');
+      const context = canvas.getContext('2d');
+      if (!context) throw new Error('Canvas context unavailable');
+      canvas.height = viewport.height;
+      canvas.width = viewport.width;
+
+      await page.render({ canvasContext: context, viewport, canvas }).promise;
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.75);
+      dataList.push(dataUrl.split(',')[1]);
+    }
+    if (dataList.length > 0) {
+      return { mimeType: 'image/jpeg', dataList };
+    }
+  } catch (err) {
+    console.warn('PDF to JPEG render failed, falling back to raw PDF:', err);
+  }
+  return { mimeType: 'application/pdf', dataList: [toBase64(pdfBuffer)] };
+}
+
 function toBase64(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer);
   let binary = '';
@@ -299,22 +335,28 @@ function toBase64(buffer: ArrayBuffer): string {
   return btoa(binary);
 }
 
+const FLASH_FIRST_MODELS = [
+  'gemini-3.1-flash-lite',
+  'gemini-3.5-flash-lite',
+  'gemini-3.8-flash',
+  'gemini-3.7-flash',
+  'gemini-3.5-flash',
+  'gemini-2.5-flash'
+];
+
+let summarizeContextCache: {
+  timestamp: number;
+  customSop: string;
+  teachersListStr: string;
+} | null = null;
+const SUMMARIZE_CACHE_TTL_MS = 5 * 60 * 1000;
+
 export async function getAvailableModels(apiKey: string): Promise<string[]> {
   const keys = getApiKeyList(apiKey);
   if (keys.length === 0) return [];
   
-  // โมเดลหลักทางการของ Google Gemini API ที่เสถียรและโควตาสูงสุดสำหรับสกัดข้อความและ OCR (Flash family)
-  const RECOMMENDED_MODELS = [
-    'gemini-3.5-flash',
-    'gemini-2.5-flash',
-    'gemini-2.0-flash',
-    'gemini-3.5-flash-lite',
-    'gemini-2.5-flash-lite',
-    'gemini-2.0-flash-lite',
-    'gemini-flash-lite-latest',
-    'gemini-3.8-flash',
-    'gemini-3.1-flash-lite'
-  ];
+  // โมเดลหลักทางการของ Google Gemini API ตามลำดับความเร็วและเสถียร (Rule M: Flash-First)
+  const RECOMMENDED_MODELS = FLASH_FIRST_MODELS;
   
   for (const key of keys) {
     try {
@@ -370,7 +412,8 @@ export interface DocumentInfo {
 }
 
 export async function summarizeDocument(pdfBuffer: ArrayBuffer, apiKey?: string): Promise<DocumentInfo> {
-  const extractedText = await extractTextFromPdf(pdfBuffer);
+  // อ่านเฉพาะ 2 หน้าแรกเพื่อความเร็วสูงสุด (ข้อมูลหนังสือราชการอยู่หน้า 1-2 เสมอ)
+  const extractedText = await extractTextFromPdf(pdfBuffer, 2);
   const hasExtractedText = extractedText.trim().length > 100;
 
   if (apiKey) {
@@ -378,52 +421,54 @@ export async function summarizeDocument(pdfBuffer: ArrayBuffer, apiKey?: string)
     if (keys.length > 0) {
       let customSop = '';
       let teachersListStr = '';
-      try {
-        const [setsRes, teachersRes, asgRes] = await Promise.all([
-          supabase.from('settings').select('custom_sop').maybeSingle(),
-          supabase.from('teachers').select('id, prefix, first_name, last_name, position, department').eq('status', 'active'),
-          supabase.from('doc_assignments').select('assignee_id, status, incoming_docs(subject)').order('created_at', { ascending: false }).limit(60)
-        ]);
-        if (setsRes.data?.custom_sop) customSop = setsRes.data.custom_sop.trim();
 
-        const tList = teachersRes.data || [];
-        const asgList = asgRes.data || [];
-        const tPast: Record<string, string[]> = {};
-        asgList.forEach((a: any) => {
-          const tid = a.assignee_id;
-          const subj = a.incoming_docs?.subject;
-          if (tid && subj && subj !== '-' && subj !== 'หนังสือรับ' && !subj.startsWith('จองเลข')) {
-            if (!tPast[tid]) tPast[tid] = [];
-            const clean = subj.length > 32 ? subj.substring(0, 29) + '...' : subj;
-            if (tPast[tid].length < 3 && !tPast[tid].includes(clean)) tPast[tid].push(clean);
+      if (summarizeContextCache && Date.now() - summarizeContextCache.timestamp < SUMMARIZE_CACHE_TTL_MS) {
+        customSop = summarizeContextCache.customSop;
+        teachersListStr = summarizeContextCache.teachersListStr;
+      } else {
+        try {
+          const [setsRes, teachersRes, asgRes] = await Promise.all([
+            supabase.from('settings').select('custom_sop').maybeSingle(),
+            supabase.from('teachers').select('id, prefix, first_name, last_name, position, department').eq('status', 'active'),
+            supabase.from('doc_assignments').select('assignee_id, status, incoming_docs(subject)').order('created_at', { ascending: false }).limit(60)
+          ]);
+          if (setsRes.data?.custom_sop) customSop = setsRes.data.custom_sop.trim();
+
+          const tList = teachersRes.data || [];
+          const asgList = asgRes.data || [];
+          const tPast: Record<string, string[]> = {};
+          asgList.forEach((a: any) => {
+            const tid = a.assignee_id;
+            const subj = a.incoming_docs?.subject;
+            if (tid && subj && subj !== '-' && subj !== 'หนังสือรับ' && !subj.startsWith('จองเลข')) {
+              if (!tPast[tid]) tPast[tid] = [];
+              const clean = subj.length > 32 ? subj.substring(0, 29) + '...' : subj;
+              if (tPast[tid].length < 3 && !tPast[tid].includes(clean)) tPast[tid].push(clean);
+            }
+          });
+
+          if (tList.length > 0) {
+            teachersListStr = tList.map((t: any) => {
+              const name = `${t.prefix || ''}${t.first_name} ${t.last_name}`;
+              const past = tPast[t.id] || [];
+              const pastStr = past.length > 0 ? `|เคยทำ:${past.join(',')}` : '';
+              return `${t.id}|${name}(${t.position || 'ครู'},${t.department || '-'})` + pastStr;
+            }).join('\n');
           }
-        });
 
-        if (tList.length > 0) {
-          teachersListStr = tList.map((t: any) => {
-            const name = `${t.prefix || ''}${t.first_name} ${t.last_name}`;
-            const past = tPast[t.id] || [];
-            const pastStr = past.length > 0 ? ` (เคยรับผิดชอบ: ${past.join(', ')})` : '';
-            return `- ID: "${t.id}" | ${name} (${t.position || 'ครู'}, ฝ่าย: ${t.department || 'ไม่ระบุ'})${pastStr}`;
-          }).join('\n');
+          summarizeContextCache = {
+            timestamp: Date.now(),
+            customSop,
+            teachersListStr
+          };
+        } catch (e) {
+          console.warn('Error fetching settings/teachers in summarizeDocument:', e);
         }
-      } catch (e) {
-        console.warn('Error fetching settings/teachers in summarizeDocument:', e);
       }
 
-      let modelsToTry = await getAvailableModels(apiKey);
-      if (modelsToTry.length === 0) {
-        modelsToTry = [
-          "gemini-3.5-flash",
-          "gemini-2.5-flash",
-          "gemini-2.0-flash",
-          "gemini-3.5-flash-lite",
-          "gemini-2.5-flash-lite",
-          "gemini-flash-lite-latest"
-        ];
-      }
-
-      const apiVersions = ["v1beta"];
+      // ใช้ Flash-First Priority Chain โดยตรง ไม่ต้องเสียเวลายิง List Models ก่อนทุกครั้ง
+      const modelsToTry = FLASH_FIRST_MODELS;
+      const textForPrompt = hasExtractedText ? extractedText.slice(0, 3500) : '';
 
       const prompt = `คุณคือผู้ช่วยงานสารบรรณโรงเรียน จงวิเคราะห์หนังสือราชการนี้และสกัดข้อมูลออกมาเป็น JSON format เท่านั้น โดยมีฟิลด์ดังนี้:
       {
@@ -439,61 +484,71 @@ export async function summarizeDocument(pdfBuffer: ArrayBuffer, apiKey?: string)
         "suggested_assignee_dept": "ฝ่ายที่ควรรับผิดชอบ เช่น งานวิชาการ, งานบริหารงานบุคคล, งานงบประมาณและแผน, งานบริหารทั่วไป, กิจการนักเรียน",
         "suggested_reason": "เหตุผลสั้นๆ 1 ประโยค ทำไมจึงแนะนำครูท่านนี้ เช่น ตรงกับประวัติงาน CCT / เป็นหัวหน้าฝ่ายวิชาการ"
       }
-      ${teachersListStr ? `\nรายชื่อครูและตัวอย่างงานที่เคยรับผิดชอบในอดีต:\n${teachersListStr}\n` : ''}
+      ${teachersListStr ? `\nรายชื่อครู (ID|ชื่อ(ตำแหน่ง,ฝ่าย)|งานที่เคยรับ):\n${teachersListStr}\n` : ''}
       ${customSop ? `\n[แนวปฏิบัติเฉพาะและภาระงานของโรงเรียน (SOP)]:\n${customSop}\n` : ''}
       ตอบกลับเฉพาะ JSON ล้วนๆ ห้ามมีข้อความอื่นนอก JSON`;
 
-      const maxAttempts = 3;
+      // เตรียม Payload เพียงครั้งเดียวก่อนเข้าลูป retry
+      let baseContents: any[];
+      if (hasExtractedText) {
+        baseContents = [{ parts: [{ text: `${prompt}\n\nเนื้อหาหนังสือ:\n${textForPrompt}` }] }];
+      } else {
+        const rendered = await renderPdfFirstPagesToJpeg(pdfBuffer, 2);
+        const mediaParts = rendered.dataList.map(data => ({
+          inline_data: { mime_type: rendered.mimeType, data }
+        }));
+        baseContents = [{ parts: [...mediaParts, { text: prompt }] }];
+      }
+
+      const maxAttempts = 2;
       for (let attempt = 0; attempt < maxAttempts; attempt++) {
         const currentKey = keys[(attempt + Math.floor(Math.random() * keys.length)) % keys.length];
 
         for (const modelName of modelsToTry) {
-          for (const version of apiVersions) {
-            try {
-              const url = `https://generativelanguage.googleapis.com/${version}/models/${modelName}:generateContent?key=${currentKey}`;
-              
-              let contents: any[] = [];
-              if (hasExtractedText) {
-                contents = [{ parts: [{ text: `${prompt}\n\nเนื้อหาหนังสือ:\n${extractedText}` }] }];
-              } else {
-                const base64Pdf = toBase64(pdfBuffer);
-                contents = [{
-                  parts: [
-                    { inline_data: { mime_type: "application/pdf", data: base64Pdf } },
-                    { text: prompt }
-                  ]
-                }];
-              }
+          const controller = new AbortController();
+          const timeoutId = setTimeout(() => controller.abort(), 10000);
+          try {
+            const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${currentKey}`;
+            const generationConfig: any = {
+              temperature: 0.1,
+              maxOutputTokens: 800,
+              response_mime_type: "application/json"
+            };
+            if (modelName.startsWith('gemini-2.5')) {
+              generationConfig.thinkingConfig = { thinkingBudget: 0 };
+            }
 
-              const response = await fetch(url, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ 
-                  contents,
-                  generationConfig: { response_mime_type: "application/json" }
-                })
-              });
+            const response = await fetch(url, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              signal: controller.signal,
+              body: JSON.stringify({
+                contents: baseContents,
+                generationConfig
+              })
+            });
 
-              if (response.ok) {
-                const data = await response.json();
-                const aiText = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
-                if (aiText) {
-                  try {
-                    return JSON.parse(aiText);
-                  } catch (parseErr) {
-                    console.warn('AI returned non-JSON, trying to fix...', aiText);
-                    const jsonMatch = aiText.match(/\{[\s\S]*\}/);
-                    if (jsonMatch) return JSON.parse(jsonMatch[0]);
-                  }
+            if (response.ok) {
+              const data = await response.json();
+              const aiText = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+              if (aiText) {
+                try {
+                  return JSON.parse(aiText);
+                } catch {
+                  console.warn('AI returned non-JSON, trying to fix...', aiText);
+                  const jsonMatch = aiText.match(/\{[\s\S]*\}/);
+                  if (jsonMatch) return JSON.parse(jsonMatch[0]);
                 }
               }
-            } catch (err: any) {
-              // Silent fail
             }
+          } catch {
+            // Silent fail and fallback to next model/attempt
+          } finally {
+            clearTimeout(timeoutId);
           }
         }
         if (attempt < maxAttempts - 1) {
-          await new Promise(r => setTimeout(r, 2000 * (attempt + 1)));
+          await new Promise(r => setTimeout(r, 800));
         }
       }
     }
