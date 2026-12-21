@@ -172,7 +172,37 @@ def ensure_chrome_running() -> None:
     raise RuntimeError("ไม่สามารถเชื่อมต่อ Chrome CDP Port 9223 ได้")
 
 
-def get_active_page(p):
+def ensure_logged_in(page, office_user: str = "", office_pass: str = "") -> None:
+    page.goto(HOME_OFFICE_URL, wait_until="domcontentloaded", timeout=45000)
+    page.wait_for_timeout(800)
+    body_text = page.inner_text("body")
+    if "แฟ้มหนังสือราชการ" in body_text or "เข้าใหม่" in body_text:
+        return
+    if not office_user or not office_pass:
+        raise RuntimeError("Session เว็บเขตหมดอายุ และไม่ได้ระบุ OFFICE_USERNAME / OFFICE_PASSWORD")
+
+    log.info("กำลังเข้าสู่ระบบ My Office เขต 2 อัตโนมัติ (Headless)...")
+    user_loc = page.locator('input[name*="user"], input[name*="login"], input[type="text"]').first
+    pass_loc = page.locator('input[type="password"]').first
+    user_loc.fill(office_user)
+    pass_loc.fill(office_pass)
+    submit_loc = page.locator('button[type="submit"], input[type="submit"]').first
+    submit_loc.click()
+    page.wait_for_load_state("domcontentloaded", timeout=30000)
+    page.wait_for_timeout(1200)
+    body_after = page.inner_text("body")
+    if "เข้าสู่ระบบ" in body_after and "แฟ้มหนังสือราชการ" not in body_after and "เข้าใหม่" not in body_after:
+        raise RuntimeError("เข้าสู่ระบบเว็บเขตอัตโนมัติไม่สำเร็จ (ตรวจสอบรหัสผ่านหรืออาจติด CAPTCHA)")
+
+
+def get_active_page(p, headless: bool = False, office_user: str = "", office_pass: str = ""):
+    if headless:
+        browser = p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
+        context = browser.new_context(ignore_https_errors=True)
+        page = context.new_page()
+        ensure_logged_in(page, office_user, office_pass)
+        return browser, context, page
+
     ensure_chrome_running()
     browser = p.chromium.connect_over_cdp(CDP_URL)
     context = browser.contexts[0]
@@ -1147,11 +1177,59 @@ def process_pending_actions(sb: SupabaseRest, context, page) -> None:
             send_telegram_message(bot_token, cid, f"❌ กดจัดเก็บไม่สำเร็จ: {e}")
 
 
+HEARTBEAT_EXTERNAL_ID = "__watcher_heartbeat__"
+
+
+def touch_heartbeat(sb: SupabaseRest, source: str = "local") -> None:
+    try:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        rows = sb.select("district_doc_queue", f"select=id&external_id=eq.{HEARTBEAT_EXTERNAL_ID}")
+        if rows:
+            sb.update("district_doc_queue", f"id=eq.{rows[0]['id']}", {"status": "heartbeat", "subject": source, "updated_at": now_iso})
+        else:
+            sb.insert(
+                "district_doc_queue",
+                {
+                    "external_id": HEARTBEAT_EXTERNAL_ID,
+                    "doc_number": "-",
+                    "subject": source,
+                    "sender_info": "system",
+                    "status": "heartbeat",
+                    "updated_at": now_iso,
+                },
+            )
+    except Exception as e:
+        log.warning("Heartbeat update warning: %s", e)
+
+
+def is_primary_alive(sb: SupabaseRest, max_age_sec: int = 300) -> bool:
+    try:
+        rows = sb.select("district_doc_queue", f"select=subject,updated_at&external_id=eq.{HEARTBEAT_EXTERNAL_ID}")
+        if not rows:
+            return False
+        row = rows[0]
+        if row.get("subject") != "local":
+            return False
+        updated_str = (row.get("updated_at") or "").replace("Z", "+00:00")
+        if not updated_str:
+            return False
+        dt = datetime.fromisoformat(updated_str)
+        age = (datetime.now(timezone.utc) - dt).total_seconds()
+        return age <= max_age_sec
+    except Exception as e:
+        log.warning("Heartbeat check warning: %s", e)
+        return False
+
+
 # ─── Entrypoint ─────────────────────────────────────────────────────────
 def main():
     global CDP_PORT, CDP_URL, USER_DATA_DIR, META_CACHE_PATH
     parser = argparse.ArgumentParser(description="District Watcher (Multi-School)")
     parser.add_argument("--once", action="store_true", help="เช็ก 1 รอบแล้วจบ")
+    parser.add_argument("--headless", action="store_true", help="รัน Headless Chromium + Auto-Login (สำหรับ Cloud Backup)")
+    parser.add_argument("--backup-only", action="store_true", help="ทำงานเฉพาะเมื่อเครื่องหลักออฟไลน์เกิน 5 นาที")
+    parser.add_argument("--office-user", type=str, default=os.getenv("OFFICE_USERNAME", ""), help="Username เว็บเขต")
+    parser.add_argument("--office-pass", type=str, default=os.getenv("OFFICE_PASSWORD", ""), help="Password เว็บเขต")
     parser.add_argument("--port", type=int, default=9223, help="Chrome CDP Port (default: 9223)")
     parser.add_argument("--profile-dir", type=str, default=USER_DATA_DIR, help="Chrome user-data-dir path")
     parser.add_argument("--env-file", type=str, default="", help="Path to school .env file")
@@ -1170,31 +1248,50 @@ def main():
         sys.exit(1)
 
     sb = SupabaseRest(cfg["url"], cfg["key"], cfg.get("gas_url", ""), cfg.get("allowed_env_chats", ""))
+
+    if args.backup_only and is_primary_alive(sb, max_age_sec=300):
+        log.info("[%s] เครื่องหลักยังออนไลน์อยู่ (Heartbeat <= 5 นาที) ข้ามโหมดสำรองค่ะ", args.school_name)
+        return
+
     last_auto_sync = 0.0
+    last_heartbeat = 0.0
     AUTO_SYNC_INTERVAL_SEC = 900  # 15 นาที
+    HEARTBEAT_INTERVAL_SEC = 60   # 1 นาที
 
     with sync_playwright() as p:
-        _, context, page = get_active_page(p)
-        if args.once:
-            process_pending_actions(sb, context, page)
-            sync_district_docs(sb, context, page, force_notify=False)
-            return
-
-        log.info("เริ่มทำงาน District Watcher (เช็กคิวทุก 5 วิ / เช็กเว็บเขตทุก 15 นาที)...")
-        while True:
-            try:
+        browser, context, page = get_active_page(p, headless=args.headless, office_user=args.office_user, office_pass=args.office_pass)
+        try:
+            if args.once:
+                if not args.headless:
+                    touch_heartbeat(sb, "local")
                 process_pending_actions(sb, context, page)
-                now = time.time()
-                if now - last_auto_sync >= AUTO_SYNC_INTERVAL_SEC:
-                    sync_district_docs(sb, context, page, force_notify=False)
-                    last_auto_sync = now
-            except Exception as e:
-                log.error("Loop warning: %s", e)
+                sync_district_docs(sb, context, page, force_notify=False)
+                return
+
+            log.info("เริ่มทำงาน District Watcher (เช็กคิวทุก 5 วิ / เช็กเว็บเขตทุก 15 นาที)...")
+            while True:
                 try:
-                    _, context, page = get_active_page(p)
+                    now = time.time()
+                    if not args.headless and now - last_heartbeat >= HEARTBEAT_INTERVAL_SEC:
+                        touch_heartbeat(sb, "local")
+                        last_heartbeat = now
+                    process_pending_actions(sb, context, page)
+                    if now - last_auto_sync >= AUTO_SYNC_INTERVAL_SEC:
+                        sync_district_docs(sb, context, page, force_notify=False)
+                        last_auto_sync = now
+                except Exception as e:
+                    log.error("Loop warning: %s", e)
+                    try:
+                        browser, context, page = get_active_page(p, headless=args.headless, office_user=args.office_user, office_pass=args.office_pass)
+                    except Exception:
+                        pass
+                time.sleep(5)
+        finally:
+            if args.headless:
+                try:
+                    browser.close()
                 except Exception:
                     pass
-            time.sleep(5)
 
 
 if __name__ == "__main__":
