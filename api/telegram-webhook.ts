@@ -1194,31 +1194,43 @@ async function executeDocAssignment(
     let finalFileUrl = doc.file_url;
     let cleanupPaths: string[] = [];
     let tempStampedPath: string | null = null;
-    if (doc.file_url && doc.file_url.includes('supabase.co') && doc.file_url.toLowerCase().includes('.pdf')) {
+    if (doc.file_url) {
       try {
-        const fileRes = await fetchWithTimeout(doc.file_url, {}, 15000);
+        let downloadUrl = doc.file_url;
+        if (downloadUrl.includes('drive.google.com')) {
+          const m1 = downloadUrl.match(/\/file\/d\/([a-zA-Z0-9_-]+)/);
+          const m2 = downloadUrl.match(/[?&]id=([a-zA-Z0-9_-]+)/);
+          const fid = m1?.[1] || m2?.[1];
+          if (fid) downloadUrl = `https://drive.google.com/uc?export=download&id=${fid}`;
+        }
+        const fileRes = await fetchWithTimeout(downloadUrl, {}, 20000);
         if (fileRes.ok) {
           const pdfBuffer = await fileRes.arrayBuffer();
-          const bkkDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Bangkok' }).format(new Date());
-          const stampedBytes = await applyStampsOnServer(pdfBuffer, {
-            ...directorPlacement,
-            order: instruction,
-            signer: resolvedSigner.name,
-            position: resolvedSigner.position,
-            date: bkkDate,
-            signatureUrl: resolvedSigner.signatureUrl,
-          });
+          const hdr = new Uint8Array(pdfBuffer, 0, Math.min(4, pdfBuffer.byteLength));
+          const isPdfBytes = hdr.length === 4 && hdr[0] === 0x25 && hdr[1] === 0x50 && hdr[2] === 0x44 && hdr[3] === 0x46;
+          if (isPdfBytes) {
+            const bkkDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Bangkok' }).format(new Date());
+            const stampedBytes = await applyStampsOnServer(pdfBuffer, {
+              ...directorPlacement,
+              order: instruction,
+              signer: resolvedSigner.name,
+              position: resolvedSigner.position,
+              date: bkkDate,
+              signatureUrl: resolvedSigner.signatureUrl,
+            });
 
-          const uploadResult = await uploadStampedPdfWithGasFallback({
-            supabase,
-            doc,
-            stampedBytes,
-            logTag: '[TELEGRAM WEBHOOK]',
-            gasTimeoutMs: 15000,
-          });
-          finalFileUrl = uploadResult.fileUrl;
-          cleanupPaths = uploadResult.cleanupPaths;
-          tempStampedPath = uploadResult.tempStampedPath;
+            const uploadResult = await uploadStampedPdfWithGasFallback({
+              supabase,
+              doc,
+              stampedBytes,
+              settingsGasUrl: (settings as any)?.gas_url,
+              logTag: '[TELEGRAM WEBHOOK]',
+              gasTimeoutMs: 20000,
+            });
+            finalFileUrl = uploadResult.fileUrl;
+            cleanupPaths = uploadResult.cleanupPaths;
+            tempStampedPath = uploadResult.tempStampedPath;
+          }
         }
       } catch (pdfErr) {
         console.error('[TELEGRAM WEBHOOK] Server PDF Stamping failed:', pdfErr);
