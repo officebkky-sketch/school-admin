@@ -791,6 +791,39 @@ export default function IncomingDocs() {
 
     setIsSaving(true);
     try {
+      // 0. ประทับตราเสนอ ผอ. อัตโนมัติสำหรับฉบับที่ลงรับจาก Telegram และยังไม่มีตราเสนอ
+      const vercelUrl = getVercelBaseUrl();
+      for (const docItem of docsToPropose) {
+        let extraObj: Record<string, any> = {};
+        try {
+          if (docItem.remark) {
+            extraObj = typeof docItem.remark === 'string' ? JSON.parse(docItem.remark) : { ...docItem.remark };
+          }
+        } catch {
+          extraObj = {};
+        }
+        if (extraObj.source === 'district_auto_sync' && !extraObj.stamped_proposal && docItem.file_url) {
+          try {
+            const stampResp = await fetch(`${vercelUrl}/api/stamp-proposal`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                docId: docItem.id,
+                signerName: profile?.display_name || 'เจ้าหน้าที่ธุรการ',
+                signatureUrl: profile?.signature_url || undefined,
+              }),
+            });
+            if (stampResp.ok) {
+              const stampJson = await stampResp.json();
+              if (stampJson.file_url) docItem.file_url = stampJson.file_url;
+              if (stampJson.remark) docItem.remark = stampJson.remark;
+            }
+          } catch (stampErr) {
+            console.warn('[BULK PROPOSE] Auto-stamp proposal fallback warning:', stampErr);
+          }
+        }
+      }
+
       // 1. DB-First: อัปเดตสถานะใน Supabase เป็น 'pending' ทันที
       const { error: dbError } = await supabase
         .from('incoming_docs')
@@ -800,7 +833,11 @@ export default function IncomingDocs() {
       if (dbError) throw dbError;
 
       // 2. Instant Optimistic UI: ปรับสถานะบนหน้าจอทันที (เปลี่ยนเป็น 'รอ ผอ. เกษียณ' เสี้ยววินาที)
-      setDocs(prev => prev.map(d => targetIds.includes(d.id) ? { ...d, status: 'pending' } : d));
+      const updatedMap = new Map(docsToPropose.map(d => [d.id, d]));
+      setDocs(prev => prev.map(d => {
+        const updated = updatedMap.get(d.id);
+        return updated ? { ...d, status: 'pending', file_url: updated.file_url, remark: updated.remark } : d;
+      }));
       setSelectedHoldingIds([]);
       window.dispatchEvent(new Event('refresh-saraban-badges'));
       setIsSaving(false);

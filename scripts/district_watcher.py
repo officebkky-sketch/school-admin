@@ -924,6 +924,7 @@ def process_pending_actions(sb: SupabaseRest, context, page) -> None:
                 "suggested_teacher_id": row.get("suggested_teacher_id"),
                 "suggested_teacher_name": row.get("suggested_teacher_name"),
                 "source": "district_auto_sync",
+                "stamped_proposal": False,
                 "external_id": row.get("external_id"),
             }
 
@@ -985,117 +986,147 @@ def process_pending_actions(sb: SupabaseRest, context, page) -> None:
             sb.update("district_doc_queue", f"id=eq.{row['id']}", {"status": "error", "error_message": str(e)})
             send_telegram_message(bot_token, cid, f"❌ ลงรับหนังสือไม่สำเร็จ: {e}")
 
-    # 4. propose_requested (ประทับตราเสนอ ผอ. + ส่งแจ้ง ผอ. เกษียณสั่งการทาง Telegram)
-    propose_reqs = sb.select("district_doc_queue", "select=*&status=eq.propose_requested")
-    for row in propose_reqs:
-        cid = row.get("requested_by_chat_id")
+    # 4. propose_requested และ propose_all_now
+    def execute_propose_for_row(row: Dict[str, Any], cid: Optional[str], notify_requester: bool = True) -> int:
+        inc_id = row.get("incoming_doc_id")
+        if not inc_id:
+            raise RuntimeError("ไม่พบรหัสหนังสือรับ (incoming_doc_id)")
+        inc_list = sb.select("incoming_docs", f"select=*&id=eq.{inc_id}&limit=1")
+        if not inc_list:
+            raise RuntimeError("ไม่พบข้อมูลหนังสือใน incoming_docs")
+        inc = inc_list[0]
+
+        now_be = inc.get("doc_year") or (datetime.now().year + 543)
+        now_date = inc.get("doc_date") or datetime.now().strftime("%Y-%m-%d")
+        now_time = datetime.now().strftime("%H:%M")
+
+        proposer = ctx_data["profiles_by_chat"].get(str(cid or ""), {})
+        proposer_name = proposer.get("display_name") or "นายไพโรจน์ มากแก้ว"
+        proposer_sig_url = proposer.get("signature_url") or ""
+
+        raw_pdf = download_via_browser(context, row["main_pdf_url"])
+        cleaned_pdf_for_detect = strip_trailing_blank_pages(raw_pdf)
+        cover_end_page = get_cover_end_page(row["external_id"], cleaned_pdf_for_detect)
+
+        stamped_pdf, stamp_positions = stamp_pdf_bytes(
+            cleaned_pdf_for_detect,
+            {
+                "docNumber": str(inc.get("doc_number") or "1"),
+                "date": now_date,
+                "time": now_time,
+                "urgency": inc.get("urgency") or "ปกติ",
+                "summary": row.get("ai_summary") or inc.get("subject") or "โปรดดูรายละเอียดตามหนังสือ",
+                "proposal": "เพื่อโปรดพิจารณาและมอบหมายผู้รับผิดชอบ",
+                "signer": proposer_name,
+                "signatureUrl": proposer_sig_url,
+                "includeProposal": True,
+                "proposalPage": cover_end_page,
+            },
+        )
+        proposed_url = upload_to_gas_drive(
+            ctx_data["gas_url"],
+            f"district_{row['external_id']}_proposed.pdf",
+            stamped_pdf,
+            int(now_be),
+        )
+
+        remark_obj: Dict[str, Any] = {}
         try:
-            inc_id = row.get("incoming_doc_id")
-            if not inc_id:
-                raise RuntimeError("ไม่พบรหัสหนังสือรับ (incoming_doc_id)")
-            inc_list = sb.select("incoming_docs", f"select=*&id=eq.{inc_id}&limit=1")
-            if not inc_list:
-                raise RuntimeError("ไม่พบข้อมูลหนังสือใน incoming_docs")
-            inc = inc_list[0]
+            if inc.get("remark"):
+                remark_obj = json.loads(inc["remark"]) if isinstance(inc["remark"], str) else inc["remark"]
+        except Exception:
+            remark_obj = {}
 
-            now_be = inc.get("doc_year") or (datetime.now().year + 543)
-            now_date = inc.get("doc_date") or datetime.now().strftime("%Y-%m-%d")
-            now_time = datetime.now().strftime("%H:%M")
+        prop_page = stamp_positions.get("proposalPage", 1)
+        remark_obj.update(
+            {
+                "stamp_page": prop_page,
+                "director_stamp_page": prop_page,
+                "receipt_pos": stamp_positions.get("receipt_pos"),
+                "proposal_pos": stamp_positions.get("proposal_pos"),
+                "director_pos": stamp_positions.get("director_pos"),
+                "stamped_proposal": True,
+            }
+        )
 
-            proposer = ctx_data["profiles_by_chat"].get(str(cid or ""), {})
-            proposer_name = proposer.get("display_name") or "นายไพโรจน์ มากแก้ว"
-            proposer_sig_url = proposer.get("signature_url") or ""
+        sb.update(
+            "incoming_docs",
+            f"id=eq.{inc_id}",
+            {
+                "file_url": proposed_url,
+                "status": "pending",
+                "remark": json.dumps(remark_obj, ensure_ascii=False),
+            },
+        )
+        sb.update(
+            "district_doc_queue",
+            f"id=eq.{row['id']}",
+            {"status": "proposed", "updated_at": datetime.now(timezone.utc).isoformat()},
+        )
 
-            raw_pdf = download_via_browser(context, row["main_pdf_url"])
-            cleaned_pdf_for_detect = strip_trailing_blank_pages(raw_pdf)
-            cover_end_page = get_cover_end_page(row["external_id"], cleaned_pdf_for_detect)
-
-            stamped_pdf, stamp_positions = stamp_pdf_bytes(
-                cleaned_pdf_for_detect,
-                {
-                    "docNumber": str(inc.get("doc_number") or "1"),
-                    "date": now_date,
-                    "time": now_time,
-                    "urgency": inc.get("urgency") or "ปกติ",
-                    "summary": row.get("ai_summary") or inc.get("subject") or "โปรดดูรายละเอียดตามหนังสือ",
-                    "proposal": "เพื่อโปรดพิจารณาและมอบหมายผู้รับผิดชอบ",
-                    "signer": proposer_name,
-                    "signatureUrl": proposer_sig_url,
-                    "includeProposal": True,
-                    "proposalPage": cover_end_page,
-                },
+        dir_buttons = []
+        if row.get("suggested_teacher_id") and row.get("suggested_teacher_name"):
+            dir_buttons.append(
+                [{"text": f"✅ มอบหมาย {row['suggested_teacher_name']} ทันที", "callback_data": f"action=sm_asg&id={inc_id}"}]
             )
-            proposed_url = upload_to_gas_drive(
-                ctx_data["gas_url"],
-                f"district_{row['external_id']}_proposed.pdf",
-                stamped_pdf,
-                int(now_be),
-            )
+        dir_buttons.append([{"text": "✍️ เกษียณสั่งการ / มอบหมาย", "callback_data": f"action=start_assign&id={inc_id}"}])
 
-            remark_obj: Dict[str, Any] = {}
-            try:
-                if inc.get("remark"):
-                    remark_obj = json.loads(inc["remark"]) if isinstance(inc["remark"], str) else inc["remark"]
-            except Exception:
-                remark_obj = {}
+        att_urls = inc.get("attachment_urls") or []
+        att_lines = "".join(f"\n   🔹 <a href=\"{u}\">ไฟล์แนบที่ {i+1}</a>" for i, u in enumerate(att_urls))
+        dir_msg = (
+            f"🟢 <b>[ปกติ] เสนอหนังสือรอเกษียณ</b>\n"
+            f"🔢 <b>เลขที่รับ:</b> {html.escape(str(inc.get('doc_number')))}/{now_be}\n"
+            f"🏢 <b>จาก:</b> {html.escape(str(inc.get('from_agency')))}\n"
+            f"📌 <b>เรื่อง:</b> {html.escape(str(inc.get('subject')))}\n"
+            f"📝 <b>สรุป:</b> {html.escape(str(row.get('ai_summary') or '-'))}\n"
+            f"📄 <a href=\"{proposed_url}\">เปิดดูหนังสือ (ประทับตราเสนอแล้ว)</a>"
+            f"{att_lines}"
+        )
+        for d_cid in ctx_data["proposal_targets"]:
+            send_telegram_message(bot_token, d_cid, dir_msg, {"inline_keyboard": dir_buttons})
 
-            prop_page = stamp_positions.get("proposalPage", 1)
-            remark_obj.update(
-                {
-                    "stamp_page": prop_page,
-                    "director_stamp_page": prop_page,
-                    "receipt_pos": stamp_positions.get("receipt_pos"),
-                    "proposal_pos": stamp_positions.get("proposal_pos"),
-                    "director_pos": stamp_positions.get("director_pos"),
-                }
-            )
-
-            sb.update(
-                "incoming_docs",
-                f"id=eq.{inc_id}",
-                {
-                    "file_url": proposed_url,
-                    "status": "pending",
-                    "remark": json.dumps(remark_obj, ensure_ascii=False),
-                },
-            )
-            sb.update(
-                "district_doc_queue",
-                f"id=eq.{row['id']}",
-                {"status": "proposed", "updated_at": datetime.now(timezone.utc).isoformat()},
-            )
-
-            # ส่งการ์ดแจ้งเตือน ผอ. เกษียณสั่งการทาง Telegram
-            dir_buttons = []
-            if row.get("suggested_teacher_id") and row.get("suggested_teacher_name"):
-                dir_buttons.append(
-                    [{"text": f"✅ มอบหมาย {row['suggested_teacher_name']} ทันที", "callback_data": f"action=sm_asg&id={inc_id}"}]
-                )
-            dir_buttons.append([{"text": "✍️ เกษียณสั่งการ / มอบหมาย", "callback_data": f"action=start_assign&id={inc_id}"}])
-
-            att_urls = inc.get("attachment_urls") or []
-            att_lines = "".join(f"\n   🔹 <a href=\"{u}\">ไฟล์แนบที่ {i+1}</a>" for i, u in enumerate(att_urls))
-            dir_msg = (
-                f"🟢 <b>[ปกติ] เสนอหนังสือรอเกษียณ</b>\n"
-                f"🔢 <b>เลขที่รับ:</b> {inc.get('doc_number')}/{now_be}\n"
-                f"🏢 <b>จาก:</b> {inc.get('from_agency')}\n"
-                f"📌 <b>เรื่อง:</b> {inc.get('subject')}\n"
-                f"📝 <b>สรุป:</b> {row.get('ai_summary') or '-'}\n"
-                f"📄 <a href=\"{proposed_url}\">เปิดดูหนังสือ (ประทับตราเสนอแล้ว)</a>"
-                f"{att_lines}"
-            )
-            for d_cid in ctx_data["proposal_targets"]:
-                send_telegram_message(bot_token, d_cid, dir_msg, {"inline_keyboard": dir_buttons})
-
+        if notify_requester and cid:
             send_telegram_message(
                 bot_token,
                 cid,
                 f"📨 <b>เสนอ ผอ. เรียบร้อยแล้วค่ะ!</b>\nประทับตราเสนอที่หน้า {prop_page} (มุมซ้ายล่าง) และส่งแจ้งเตือน ผอ. เกษียณสั่งการใน Telegram แล้ว",
             )
+        return prop_page
+
+    propose_reqs = sb.select("district_doc_queue", "select=*&status=eq.propose_requested")
+    for row in propose_reqs:
+        cid = row.get("requested_by_chat_id")
+        try:
+            execute_propose_for_row(row, cid, notify_requester=True)
         except Exception as e:
             log.error("เสนอ ผอ. ล้มเหลว (%s): %s", row["id"], e)
             sb.update("district_doc_queue", f"id=eq.{row['id']}", {"status": "error", "error_message": str(e)})
             send_telegram_message(bot_token, cid, f"❌ เสนอ ผอ. ไม่สำเร็จ: {e}")
+
+    propose_all_cmds = sb.select("district_doc_queue", "select=id,requested_by_chat_id&status=eq.propose_all_now")
+    for p_cmd in propose_all_cmds:
+        sb.delete("district_doc_queue", f"id=eq.{p_cmd['id']}")
+        cid = p_cmd.get("requested_by_chat_id")
+        accepted_rows = sb.select("district_doc_queue", "select=*&status=eq.accepted&order=created_at.asc")
+        if not accepted_rows:
+            send_telegram_message(bot_token, cid, "✅ ขณะนี้ไม่มีหนังสือที่ลงรับไว้รอเสนอ ผอ. ค่ะ")
+            continue
+        ok_count = 0
+        fail_count = 0
+        for a_row in accepted_rows:
+            try:
+                execute_propose_for_row(a_row, cid, notify_requester=False)
+                ok_count += 1
+            except Exception as e:
+                fail_count += 1
+                log.error("เสนอ ผอ. หลายฉบับล้มเหลว (%s): %s", a_row["id"], e)
+                sb.update("district_doc_queue", f"id=eq.{a_row['id']}", {"status": "error", "error_message": str(e)})
+        send_telegram_message(
+            bot_token,
+            cid,
+            f"📨 <b>เสนอ ผอ. พร้อมกันเรียบร้อยแล้วค่ะ!</b>\n✅ สำเร็จ: <b>{ok_count}</b> ฉบับ"
+            + (f"\n❌ ล้มเหลว: <b>{fail_count}</b> ฉบับ" if fail_count else ""),
+        )
 
     # 5. ignore_requested
     ignore_reqs = sb.select("district_doc_queue", "select=*&status=eq.ignore_requested")
