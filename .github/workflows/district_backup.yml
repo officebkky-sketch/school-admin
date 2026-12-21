@@ -1,56 +1,55 @@
 name: District Watcher Cloud Backup
 
-    on:
-      schedule:
-        # ทุก 20 นาที วันจันทร์-ศุกร์ เวลา 07:00 - 17:59 น. (เวลาไทย UTC+7 = 00:00 - 10:59 UTC)
-        - cron: '*/20 0-10 * * 1-5'
-      workflow_dispatch:
+on:
+  schedule:
+    - cron: '*/20 0-10 * * 1-5'
+  workflow_dispatch:
 
-    jobs:
-      backup-khuankhokya:
-        runs-on: ubuntu-latest
-        timeout-minutes: 10
-        concurrency:
-          group: district-backup-khuankhokya
-          cancel-in-progress: false
-        steps:
-          - uses: actions/checkout@v4
-          - uses: actions/setup-python@v5
-            with:
-              python-version: '3.11'
-          - run: |
-              python -m pip install --upgrade pip
-              pip install requests urllib3 pymupdf playwright
-              playwright install chromium
-          - env:
-              SUPABASE_URL: ${{ secrets.KKY_SUPABASE_URL }}
-              SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.KKY_SUPABASE_KEY }}
-              GAS_URL: ${{ secrets.KKY_GAS_URL }}
-              OFFICE_USERNAME: ${{ secrets.KKY_OFFICE_USER }}
-              OFFICE_PASSWORD: ${{ secrets.KKY_OFFICE_PASS }}
-              ALLOWED_TELEGRAM_CHATS: ${{ secrets.KKY_ALLOWED_CHATS }}
-            run: python scripts/district_watcher.py --once --headless --backup-only --school-name "บ้านควนโคกยา"
+jobs:
+  backup-khuankhokya:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: district-backup-khuankhokya
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          python -m pip install --upgrade pip
+          pip install requests urllib3 pymupdf playwright
+          playwright install chromium
+      - env:
+          SUPABASE_URL: ${{ secrets.KKY_SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.KKY_SUPABASE_KEY }}
+          GAS_URL: ${{ secrets.KKY_GAS_URL }}
+          OFFICE_USERNAME: ${{ secrets.KKY_OFFICE_USER }}
+          OFFICE_PASSWORD: ${{ secrets.KKY_OFFICE_PASS }}
+          ALLOWED_TELEGRAM_CHATS: ${{ secrets.KKY_ALLOWED_CHATS }}
+        run: python scripts/district_watcher.py --once --headless --backup-only --school-name "Khuankhokya"
 
-      backup-watthakhwai:
-        runs-on: ubuntu-latest
-        timeout-minutes: 10
-        concurrency:
-          group: district-backup-watthakhwai
-          cancel-in-progress: false
-        steps:
-          - uses: actions/checkout@v4
-          - uses: actions/setup-python@v5
-            with:
-              python-version: '3.11'
-          - run: |
-              python -m pip install --upgrade pip
-              pip install requests urllib3 pymupdf playwright
-              playwright install chromium
-          - env:
-              SUPABASE_URL: ${{ secrets.WTK_SUPABASE_URL }}
-              SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.WTK_SUPABASE_KEY }}
-              GAS_URL: ${{ secrets.WTK_GAS_URL }}
-              OFFICE_USERNAME: ${{ secrets.WTK_OFFICE_USER }}
-              OFFICE_PASSWORD: ${{ secrets.WTK_OFFICE_PASS }}
-              ALLOWED_TELEGRAM_CHATS: ${{ secrets.WTK_ALLOWED_CHATS }}
-            run: python scripts/district_watcher.py --once --headless --backup-only --school-name "วัดท่าควาย"
+  backup-watthakhwai:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: district-backup-watthakhwai
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          python -m pip install --upgrade pip
+          pip install requests urllib3 pymupdf playwright
+          playwright install chromium
+      - env:
+          SUPABASE_URL: ${{ secrets.WTK_SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.WTK_SUPABASE_KEY }}
+          GAS_URL: ${{ secrets.WTK_GAS_URL }}
+          OFFICE_USERNAME: ${{ secrets.WTK_OFFICE_USER }}
+          OFFICE_PASSWORD: ${{ secrets.WTK_OFFICE_PASS }}
+          ALLOWED_TELEGRAM_CHATS: ${{ secrets.WTK_ALLOWED_CHATS }}
+        run: python scripts/district_watcher.py --once --headless --backup-only --school-name "WatThaKhwai"
