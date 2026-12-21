@@ -8,6 +8,7 @@ District Watcher Script (เฉพาะโรงเรียนบ้านค�
 import argparse
 import base64
 import glob
+import html
 import json
 import logging
 import os
@@ -28,8 +29,14 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 # ─── Configuration ──────────────────────────────────────────────────────
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-TARGET_URL = "https://office.phatthalung2.go.th/2569/index.php?name=tkk4&category=20"
 BASE_OFFICE_URL = "https://office.phatthalung2.go.th/2569/"
+HOME_OFFICE_URL = f"{BASE_OFFICE_URL}index.php"
+DETECTED_CATEGORY = "20"
+TARGET_MODULES = [
+    {"mod": "tkk4", "label": "หนังสือราชการเขต"},
+    {"mod": "tkk8", "label": "ข่าวสาร/หนังสือเวียนเขต"},
+    {"mod": "tkk7", "label": "หนังสือจากโรงเรียน"},
+]
 CDP_PORT = 9223
 CDP_URL = f"http://127.0.0.1:{CDP_PORT}"
 CHROME_PATH = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
@@ -56,6 +63,7 @@ def load_supabase_config(custom_env_file: Optional[str] = None) -> Dict[str, str
     service_key = os.getenv("SUPABASE_SERVICE_ROLE_KEY") or ""
     anon_key = os.getenv("VITE_SUPABASE_ANON_KEY") or os.getenv("SUPABASE_ANON_KEY") or ""
     gas_url = os.getenv("VITE_GAS_URL") or os.getenv("GAS_URL") or ""
+    allowed_env_chats = os.getenv("ALLOWED_TELEGRAM_CHATS") or ""
 
     if custom_env_file:
         env_files = [str(Path(custom_env_file) if Path(custom_env_file).is_absolute() else (PROJECT_ROOT / custom_env_file))]
@@ -72,6 +80,10 @@ def load_supabase_config(custom_env_file: Optional[str] = None) -> Dict[str, str
             m_gas = re.search(r"^(?:VITE_GAS_URL|GAS_URL)\s*=\s*([^\r\n]+)", text, re.M)
             if m_gas:
                 gas_url = m_gas.group(1).strip().strip('"').strip("'")
+        if not allowed_env_chats:
+            m_ac = re.search(r"^ALLOWED_TELEGRAM_CHATS\s*=\s*([^\r\n]+)", text, re.M)
+            if m_ac:
+                allowed_env_chats = m_ac.group(1).strip().strip('"').strip("'")
         if not sb_url:
             for k in ("SUPABASE_URL", "VITE_SUPABASE_URL"):
                 m = re.search(rf"^{k}\s*=\s*([^\r\n]+)", text, re.M)
@@ -96,14 +108,15 @@ def load_supabase_config(custom_env_file: Optional[str] = None) -> Dict[str, str
                         break
 
     sb_key = service_key or anon_key
-    return {"url": sb_url.rstrip("/"), "key": sb_key, "gas_url": gas_url}
+    return {"url": sb_url.rstrip("/"), "key": sb_key, "gas_url": gas_url, "allowed_env_chats": allowed_env_chats}
 
 
 # ─── Supabase REST Helper ───────────────────────────────────────────────
 class SupabaseRest:
-    def __init__(self, url: str, key: str, default_gas_url: str = ""):
+    def __init__(self, url: str, key: str, default_gas_url: str = "", allowed_env_chats: str = ""):
         self.url = url.rstrip("/")
         self.default_gas_url = default_gas_url
+        self.allowed_env_chats = [c.strip() for c in allowed_env_chats.split(",") if c.strip()]
         self.headers = {
             "apikey": key,
             "Authorization": f"Bearer {key}",
@@ -148,7 +161,7 @@ def ensure_chrome_running() -> None:
         CHROME_PATH,
         f"--remote-debugging-port={CDP_PORT}",
         f"--user-data-dir={USER_DATA_DIR}",
-        TARGET_URL,
+        HOME_OFFICE_URL,
     ]
     subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(15):
@@ -182,6 +195,11 @@ def send_telegram_message(bot_token: str, chat_id: str, text: str, reply_markup:
         r = requests.post(f"https://api.telegram.org/bot{bot_token}/sendMessage", json=payload, timeout=15)
         if not r.ok:
             log.warning("Telegram sendMessage warning: %s", r.text[:200])
+            if "can't parse entities" in r.text.lower():
+                plain_payload = {"chat_id": chat_id, "text": re.sub(r"<[^>]+>", "", text)[:4000]}
+                if reply_markup:
+                    plain_payload["reply_markup"] = reply_markup
+                requests.post(f"https://api.telegram.org/bot{bot_token}/sendMessage", json=plain_payload, timeout=15)
     except Exception as e:
         log.warning("Telegram sendMessage error: %s", e)
 
@@ -321,78 +339,206 @@ def summarize_pdf_with_gemini(
     return {"summary": subject[:160], "teacher_id": None, "teacher_name": None, "cover_end_page": 1}
 
 
+def parse_external_id(external_id: str) -> tuple[str, str, str]:
+    """แปลง external_id เป็น (module, year, doc_id) รองรับทั้ง tkk4 เดิม (2569_3948) และ tkk7/tkk8"""
+    parts = str(external_id or "").split("_")
+    if len(parts) >= 3 and parts[0] in ("tkk4", "tkk7", "tkk8"):
+        return parts[0], parts[1], parts[2]
+    if len(parts) == 2:
+        return "tkk4", parts[0], parts[1]
+    return "tkk4", "2569", parts[-1]
+
+
+def fetch_tkk8_popup_links(context, popup_href: str) -> List[Dict[str, str]]:
+    """ดึงลิงก์ไฟล์แนบจากหน้า popup.php ของแฟ้ม tkk8 โดยไม่รบกวนแท็บหลัก"""
+    full_url = popup_href if popup_href.startswith("http") else f"{BASE_OFFICE_URL}{popup_href.lstrip('/')}"
+    try:
+        cookies = {c["name"]: c["value"] for c in context.cookies()}
+        resp = requests.get(full_url.strip(), cookies=cookies, headers={"User-Agent": "Mozilla/5.0"}, verify=False, timeout=15)
+        if not resp.ok:
+            return []
+        html = resp.text
+        hrefs = re.findall(r'href=["\']([^"\']*(?:data/tkk8|\.pdf|\.docx?)[^"\']*)["\']', html, re.I)
+        out = []
+        seen = set()
+        for idx, h in enumerate(hrefs):
+            u = h if h.startswith("http") else f"{BASE_OFFICE_URL}{h.lstrip('/')}"
+            if u not in seen:
+                seen.add(u)
+                out.append({"name": "หนังสือนำ" if idx == 0 else f"ไฟล์แนบ_{idx}", "url": u})
+        return out
+    except Exception as e:
+        log.warning("ดึงลิงก์จาก popup tkk8 ไม่สำเร็จ: %s", e)
+        return []
+
+
 # ─── Web Scraping & Archiving on My Office ──────────────────────────────
-def scrape_district_docs(page) -> List[Dict[str, Any]]:
-    page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=45000)
-    page.wait_for_timeout(800)
+def detect_school_category_and_pending(page) -> tuple[str, set[str]]:
+    """อ่านหน้าแรก index.php เพื่อตรวจรหัส category ของโรงเรียนและแฟ้มที่มีหนังสือรอดำเนินการจริง"""
+    global DETECTED_CATEGORY
+    page.goto(HOME_OFFICE_URL, wait_until="domcontentloaded", timeout=45000)
+    page.wait_for_timeout(500)
 
     body_text = page.inner_text("body")
-    if "เข้าสู่ระบบ" in body_text and "แฟ้มหนังสือราชการ" not in body_text and "หนังสือราชการเข้าใหม่" not in body_text:
+    if "เข้าสู่ระบบ" in body_text and "แฟ้มหนังสือราชการ" not in body_text and "หนังสือรอดำเนินการ" not in body_text:
         raise RuntimeError("Session เว็บเขตหมดอายุ กรุณาล็อกอินในหน้าต่าง Chrome (My Office เขต 2) อีกครั้ง")
 
-    items = page.evaluate(
+    info = page.evaluate(
         """() => {
-            const out = [];
-            const forms = document.querySelectorAll('form[action*="name=tkk4"][action*="file=comment"]');
-            for (const form of forms) {
-                const tr = form.closest('tr');
-                if (!tr) continue;
-                const tds = tr.querySelectorAll('td');
-                if (tds.length < 4) continue;
-                const action = form.getAttribute('action') || '';
-                const idMatch = action.match(/id=(\\d+)/);
-                const yearInput = form.querySelector('input[name="YEAR"]');
-                const yearVal = yearInput ? yearInput.value : '2569';
-                if (!idMatch) continue;
-
-                const docNumber = (tds[0].innerText || '').replace(/\\u00a0/g, ' ').trim();
-                const col1Text = (tds[1].innerText || '').replace(/\\u00a0/g, ' ').trim();
-                const rawSubjectLine = col1Text.split('\\n')[0].split('เอกสาร :')[0].trim();
-                const subjectLine = rawSubjectLine
-                    .replace(/\\s*(ลว\\.?|ลงวันที่)\\s*\\d{1,2}.*$/i, '')
-                    .replace(/\\s+/g, ' ')
-                    .trim();
-                const senderInfo = (tds[2].innerText || '').replace(/\\s+/g, ' ').trim();
-
-                const links = Array.from(tds[1].querySelectorAll('a')).map(a => ({
-                    name: (a.innerText || '').trim(),
-                    href: a.getAttribute('href') || ''
-                })).filter(x => x.href);
-
-                out.push({
-                    doc_id: idMatch[1],
-                    year: yearVal,
-                    external_id: `${yearVal}_${idMatch[1]}`,
-                    doc_number: docNumber,
-                    subject: subjectLine,
-                    sender_info: senderInfo,
-                    links
-                });
+            let cat = '';
+            const pendingMods = [];
+            const links = Array.from(document.querySelectorAll('a[href*="category="]'));
+            for (const a of links) {
+                const href = a.getAttribute('href') || '';
+                const txt = (a.innerText || '').trim();
+                const m = href.match(/category=(\\d+)/);
+                if (m && !cat) cat = m[1];
+                if (href.includes('name=tkk4') && !href.includes('file=')) pendingMods.push('tkk4');
+                if (href.includes('name=tkk8') && !href.includes('file=')) pendingMods.push('tkk8');
+                if (href.includes('name=tkk7') && !href.includes('file=')) pendingMods.push('tkk7');
             }
-            return out;
+            return { cat, pendingMods: Array.from(new Set(pendingMods)) };
         }"""
     )
+    if info.get("cat"):
+        DETECTED_CATEGORY = str(info["cat"])
+    return DETECTED_CATEGORY, set(info.get("pendingMods") or [])
 
-    for it in items:
-        links = it.pop("links", [])
-        full_links = [
-            {
-                "name": lk["name"] or f"ไฟล์_{idx+1}",
-                "url": lk["href"] if lk["href"].startswith("http") else f"{BASE_OFFICE_URL}{lk['href'].lstrip('/')}",
-            }
-            for idx, lk in enumerate(links)
-        ]
-        it["main_pdf_url"] = full_links[0]["url"] if full_links else ""
-        it["attachment_urls"] = full_links[1:] if len(full_links) > 1 else []
 
-    return items
+def scrape_district_docs(page, context=None) -> List[Dict[str, Any]]:
+    all_items: List[Dict[str, Any]] = []
+    cat_id, pending_mods = detect_school_category_and_pending(page)
+
+    for m_cfg in TARGET_MODULES:
+        mod = m_cfg["mod"]
+        mod_label = m_cfg["label"]
+        if mod not in pending_mods:
+            continue
+        mod_url = f"{BASE_OFFICE_URL}index.php?name={mod}&category={cat_id}"
+        page.goto(mod_url, wait_until="domcontentloaded", timeout=45000)
+        page.wait_for_timeout(600)
+
+        body_text = page.inner_text("body")
+        if "เข้าสู่ระบบ" in body_text and "แฟ้มหนังสือราชการ" not in body_text and "เข้าใหม่" not in body_text:
+            raise RuntimeError("Session เว็บเขตหมดอายุ กรุณาล็อกอินในหน้าต่าง Chrome (My Office เขต 2) อีกครั้ง")
+
+        if mod == "tkk8":
+            items = page.evaluate(
+                """() => {
+                    const out = [];
+                    const forms = document.querySelectorAll('form[action*="name=tkk8"][action*="file=comment"]');
+                    for (const form of Array.from(forms).slice(0, 10)) {
+                        const tr = form.closest('tr');
+                        if (!tr) continue;
+                        const tds = tr.querySelectorAll('td');
+                        if (tds.length < 4) continue;
+                        const action = form.getAttribute('action') || '';
+                        const idMatch = action.match(/id=(\\d+)/);
+                        const yearInput = form.querySelector('input[name="YEAR"]');
+                        const yearVal = (yearInput && yearInput.value ? yearInput.value.trim() : '') || '2569';
+                        if (!idMatch) continue;
+
+                        const subjectLine = (tds[0].innerText || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim();
+                        const dateCol = (tds[1].innerText || '').replace(/\\s+/g, ' ').trim();
+                        const senderInfo = (tds[2].innerText || '').replace(/\\s+/g, ' ').trim();
+                        const popupAnchor = tr.querySelector('a[href*="readtkk8"]');
+                        const popupHref = popupAnchor ? (popupAnchor.getAttribute('href') || '').trim() : '';
+
+                        out.push({
+                            doc_id: idMatch[1],
+                            year: yearVal,
+                            external_id: `tkk8_${yearVal}_${idMatch[1]}`,
+                            doc_number: `ข่าวสาร/${idMatch[1]}`,
+                            subject: subjectLine,
+                            sender_info: `${senderInfo} (${dateCol})`.trim(),
+                            from_agency: 'สพป.พัทลุง เขต 2',
+                            popup_href: popupHref,
+                            links: []
+                        });
+                    }
+                    return out;
+                }"""
+            )
+        else:
+            items = page.evaluate(
+                """(mod) => {
+                    const out = [];
+                    const forms = document.querySelectorAll(`form[action*="name=${mod}"][action*="file=comment"]`);
+                    for (const form of Array.from(forms).slice(0, 10)) {
+                        const tr = form.closest('tr');
+                        if (!tr) continue;
+                        const tds = tr.querySelectorAll('td');
+                        if (tds.length < 4) continue;
+                        const action = form.getAttribute('action') || '';
+                        const idMatch = action.match(/id=(\\d+)/);
+                        const yearInput = form.querySelector('input[name="YEAR"]');
+                        const yearVal = (yearInput && yearInput.value ? yearInput.value.trim() : '') || '2569';
+                        if (!idMatch) continue;
+
+                        const docNumber = (tds[0].innerText || '').replace(/\\u00a0/g, ' ').trim();
+                        const col1Text = (tds[1].innerText || '').replace(/\\u00a0/g, ' ').trim();
+                        const rawSubjectLine = col1Text.split('\\n')[0].split('เอกสาร :')[0].trim();
+                        const subjectLine = rawSubjectLine
+                            .replace(/\\s*(ลว\\.?|ลงวันที่)\\s*\\d{1,2}.*$/i, '')
+                            .replace(/\\s+/g, ' ')
+                            .trim();
+                        const senderInfo = (tds[2].innerText || '').replace(/\\s+/g, ' ').trim();
+
+                        const links = Array.from(tds[1].querySelectorAll('a')).map(a => ({
+                            name: (a.innerText || '').trim(),
+                            href: a.getAttribute('href') || ''
+                        })).filter(x => x.href);
+
+                        out.push({
+                            doc_id: idMatch[1],
+                            year: yearVal,
+                            external_id: mod === 'tkk4' ? `${yearVal}_${idMatch[1]}` : `${mod}_${yearVal}_${idMatch[1]}`,
+                            doc_number: docNumber,
+                            subject: subjectLine,
+                            sender_info: senderInfo,
+                            from_agency: mod === 'tkk7' ? (senderInfo.split('\\n')[0].trim() || 'สถานศึกษา') : 'สพป.พัทลุง เขต 2',
+                            popup_href: '',
+                            links
+                        });
+                    }
+                    return out;
+                }""",
+                mod,
+            )
+
+        for it in items:
+            it["module"] = mod
+            it["module_label"] = mod_label
+            popup_href = it.pop("popup_href", "")
+            links = it.pop("links", [])
+            if mod == "tkk8" and popup_href and context is not None:
+                full_links = fetch_tkk8_popup_links(context, popup_href)
+            else:
+                full_links = [
+                    {
+                        "name": lk["name"] or f"ไฟล์_{idx+1}",
+                        "url": lk["href"] if lk["href"].startswith("http") else f"{BASE_OFFICE_URL}{lk['href'].lstrip('/')}",
+                    }
+                    for idx, lk in enumerate(links)
+                ]
+            it["main_pdf_url"] = full_links[0]["url"] if full_links else ""
+            it["attachment_urls"] = full_links[1:] if len(full_links) > 1 else []
+            all_items.append(it)
+
+    return all_items
 
 
 def click_archive_on_district_web(page, external_id: str) -> bool:
-    doc_id = external_id.split("_")[-1]
+    mod, _, doc_id = parse_external_id(external_id)
+    if not DETECTED_CATEGORY or DETECTED_CATEGORY == "20":
+        try:
+            detect_school_category_and_pending(page)
+        except Exception:
+            pass
+    mod_url = f"{BASE_OFFICE_URL}index.php?name={mod}&category={DETECTED_CATEGORY}"
     for attempt in range(2):
         try:
-            page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=45000)
+            page.goto(mod_url, wait_until="domcontentloaded", timeout=45000)
             break
         except Exception:
             if attempt == 1:
@@ -400,16 +546,16 @@ def click_archive_on_district_web(page, external_id: str) -> bool:
             time.sleep(2)
     page.wait_for_timeout(500)
 
-    selector = f'form[action*="id={doc_id}"] input[type="submit"][value="จัดเก็บ"]'
+    selector = f'form[action*="name={mod}"][action*="id={doc_id}"] input[type="submit"][value="จัดเก็บ"]'
     btn = page.locator(selector).first
     if btn.count() == 0:
-        log.warning("ไม่พบปุ่มจัดเก็บสำหรับ ID %s บนเว็บเขต (อาจถูกจัดเก็บไปแล้ว)", doc_id)
+        log.warning("ไม่พบปุ่มจัดเก็บสำหรับ %s ID %s บนเว็บเขต (อาจถูกจัดเก็บไปแล้ว)", mod, doc_id)
         return False
 
     btn.click()
     page.wait_for_load_state("domcontentloaded", timeout=15000)
     page.wait_for_timeout(500)
-    log.info("คลิกปุ่ม 'จัดเก็บ' บนเว็บเขตสำหรับ ID %s สำเร็จ", doc_id)
+    log.info("คลิกปุ่ม 'จัดเก็บ' บนเว็บเขตสำหรับ %s ID %s สำเร็จ", mod, doc_id)
     return True
 
 
@@ -551,6 +697,9 @@ def fetch_runtime_context(sb: SupabaseRest) -> Dict[str, Any]:
         if dc not in proposal_targets:
             proposal_targets.append(dc)
 
+    if sb.allowed_env_chats:
+        allowed_chats = list(sb.allowed_env_chats)
+
     return {
         "bot_token": settings.get("telegram_bot_token") or "",
         "gemini_key": settings.get("ai_cowork_api_key") or settings.get("gemini_api_key") or "",
@@ -563,23 +712,56 @@ def fetch_runtime_context(sb: SupabaseRest) -> Dict[str, Any]:
     }
 
 
+def build_review_card(row: Dict[str, Any], mod_label: str = "หนังสือรอตรวจ") -> tuple[str, Dict[str, Any]]:
+    att_count = len(row.get("attachment_urls") or [])
+    att_note = f"📎 <b>ไฟล์แนบ:</b> {att_count} ไฟล์\n" if att_count > 0 else ""
+    t_name = row.get("suggested_teacher_name")
+    teacher_note = f"👤 <b>แนะผู้รับผิดชอบ:</b> {html.escape(str(t_name))}\n" if t_name else ""
+    msg_text = (
+        f"📥 <b>[{html.escape(str(mod_label))}] หนังสือเข้าใหม่</b>\n"
+        f"🔢 <b>เลขหนังสือ:</b> {html.escape(str(row.get('doc_number') or '-'))}\n"
+        f"📌 <b>เรื่อง:</b> {html.escape(str(row.get('subject') or '-'))}\n"
+        f"🏢 <b>ผู้ส่ง:</b> {html.escape(str(row.get('sender_info') or '-'))}\n"
+        f"{att_note}"
+        f"🤖 <b>สรุปย่อ:</b> {html.escape(str(row.get('ai_summary') or '-'))}\n"
+        f"{teacher_note}"
+        f"\nกรุณาเลือกดำเนินการด้านล่างค่ะ 👇"
+    )
+    row_id = row["id"]
+    keyboard = {
+        "inline_keyboard": [
+            [
+                {"text": "✅ ลงรับเข้าระบบ", "callback_data": f"action=dist_accept&id={row_id}"},
+                {"text": "⏭️ ไม่เกี่ยวข้อง (ข้าม)", "callback_data": f"action=dist_ignore&id={row_id}"},
+            ],
+            [{"text": "📄 ส่งไฟล์ให้อ่านในแชท", "callback_data": f"action=dist_files&id={row_id}"}],
+        ]
+    }
+    return msg_text, keyboard
+
+
 # ─── Core Sync & Queue Handlers ─────────────────────────────────────────
 def sync_district_docs(sb: SupabaseRest, context, page, force_notify: bool = False, reply_chat_id: Optional[str] = None) -> None:
     ctx_data = fetch_runtime_context(sb)
     bot_token = ctx_data["bot_token"]
     target_chats = [reply_chat_id] if reply_chat_id else ctx_data["allowed_chats"]
 
-    docs = scrape_district_docs(page)
+    docs = scrape_district_docs(page, context)
     existing_rows = sb.select("district_doc_queue", "select=external_id")
     existing_ids = {r["external_id"] for r in existing_rows}
 
     new_count = 0
+    sent_per_mod: Dict[str, int] = {}
     for d in docs:
         if d["external_id"] in existing_ids:
             continue
+        mod_key = d.get("module", "tkk4")
+        if sent_per_mod.get(mod_key, 0) >= 5:
+            continue
+        sent_per_mod[mod_key] = sent_per_mod.get(mod_key, 0) + 1
 
         ai_info = {"summary": d["subject"], "teacher_id": None, "teacher_name": None, "cover_end_page": 1}
-        if d["main_pdf_url"]:
+        if d["main_pdf_url"] and d["main_pdf_url"].lower().endswith(".pdf"):
             try:
                 pdf_bytes = download_via_browser(context, d["main_pdf_url"])
                 ai_info = summarize_pdf_with_gemini(pdf_bytes, d["subject"], ctx_data["gemini_key"], ctx_data["teachers"])
@@ -606,28 +788,8 @@ def sync_district_docs(sb: SupabaseRest, context, page, force_notify: bool = Fal
         row_id = row["id"]
         new_count += 1
 
-        att_count = len(d["attachment_urls"])
-        att_note = f"📎 <b>ไฟล์แนบ:</b> {att_count} ไฟล์\n" if att_count > 0 else ""
-        teacher_note = f"👤 <b>แนะผู้รับผิดชอบ:</b> {ai_info['teacher_name']}\n" if ai_info.get("teacher_name") else ""
-        msg_text = (
-            f"📥 <b>หนังสือเขตเข้าใหม่ (สพป.พัทลุง เขต 2)</b>\n"
-            f"🔢 <b>เลขหนังสือ:</b> {d['doc_number']}\n"
-            f"📌 <b>เรื่อง:</b> {d['subject']}\n"
-            f"🏢 <b>ผู้ส่ง:</b> {d['sender_info']}\n"
-            f"{att_note}"
-            f"🤖 <b>สรุปย่อ:</b> {ai_info['summary']}\n"
-            f"{teacher_note}"
-            f"\nกรุณาเลือกดำเนินการด้านล่างค่ะ 👇"
-        )
-        keyboard = {
-            "inline_keyboard": [
-                [
-                    {"text": "✅ ลงรับเข้าระบบ", "callback_data": f"action=dist_accept&id={row_id}"},
-                    {"text": "⏭️ ไม่เกี่ยวข้อง (ข้าม)", "callback_data": f"action=dist_ignore&id={row_id}"},
-                ],
-                [{"text": "📄 ส่งไฟล์ให้อ่านในแชท", "callback_data": f"action=dist_files&id={row_id}"}],
-            ]
-        }
+        mod_label = d.get("module_label", "หนังสือราชการเขต")
+        msg_text, keyboard = build_review_card(row, mod_label)
         for cid in target_chats:
             send_telegram_message(bot_token, cid, msg_text, keyboard)
 
@@ -649,6 +811,21 @@ def process_pending_actions(sb: SupabaseRest, context, page) -> None:
         except Exception as e:
             if c.get("requested_by_chat_id"):
                 send_telegram_message(bot_token, c["requested_by_chat_id"], f"❌ ตรวจสอบเว็บเขตไม่สำเร็จ: {e}")
+
+    # 1.5 resend_pending_now triggers from /pending_docs
+    resends = sb.select("district_doc_queue", "select=id,requested_by_chat_id&status=eq.resend_pending_now")
+    for r_cmd in resends:
+        sb.delete("district_doc_queue", f"id=eq.{r_cmd['id']}")
+        cid = r_cmd.get("requested_by_chat_id")
+        if not cid:
+            continue
+        pending_rows = sb.select("district_doc_queue", "select=*&status=eq.pending_review&order=created_at.desc&limit=10")
+        if not pending_rows:
+            send_telegram_message(bot_token, cid, "✅ ขณะนี้ไม่มีหนังสือค้างรอตรวจในระบบค่ะ")
+        else:
+            for p_row in pending_rows:
+                msg_text, kb = build_review_card(p_row, "ค้างรอตรวจ")
+                send_telegram_message(bot_token, cid, msg_text, kb)
 
     # 2. send_files_requested
     file_reqs = sb.select("district_doc_queue", "select=*&status=eq.send_files_requested")
@@ -722,11 +899,17 @@ def process_pending_actions(sb: SupabaseRest, context, page) -> None:
                 "external_id": row.get("external_id"),
             }
 
+            mod_name, _, _ = parse_external_id(row.get("external_id", ""))
+            from_agency_val = (
+                (row.get("sender_info") or "สถานศึกษา").split("โทร")[0].strip()
+                if mod_name == "tkk7"
+                else "สพป.พัทลุง เขต 2"
+            )
             inc_rows = sb.insert(
                 "incoming_docs",
                 {
                     "doc_number": str(next_seq),
-                    "from_agency": "สพป.พัทลุง เขต 2",
+                    "from_agency": from_agency_val or "สพป.พัทลุง เขต 2",
                     "subject": row.get("subject") or "-",
                     "doc_date": datetime.now().strftime("%Y-%m-%d"),
                     "urgency": "ปกติ",
@@ -927,7 +1110,7 @@ def main():
         log.error("[%s] ไม่พบ SUPABASE_URL หรือ Key ใน .env*", args.school_name)
         sys.exit(1)
 
-    sb = SupabaseRest(cfg["url"], cfg["key"], cfg.get("gas_url", ""))
+    sb = SupabaseRest(cfg["url"], cfg["key"], cfg.get("gas_url", ""), cfg.get("allowed_env_chats", ""))
     last_auto_sync = 0.0
     AUTO_SYNC_INTERVAL_SEC = 900  # 15 นาที
 

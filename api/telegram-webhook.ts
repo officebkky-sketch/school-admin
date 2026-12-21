@@ -1970,10 +1970,43 @@ export default async function handler(req: any, res: any) {
           return res.status(200).json({ ok: true });
         }
 
+        if (action === 'dist_pending_now') {
+          await supabase.from('district_doc_queue').insert([{
+            external_id: `CMD_PENDING_${Date.now()}`,
+            status: 'resend_pending_now',
+            requested_by_chat_id: String(callbackChatId),
+          }]);
+          await answerCallbackQuery(botToken, callbackQuery.id, '📋 กำลังดึงการ์ดหนังสือที่ยังค้างรอตรวจมาให้ค่ะ...');
+          return res.status(200).json({ ok: true });
+        }
+
         const queueId = params.get('id');
         if (!queueId) {
           await answerCallbackQuery(botToken, callbackQuery.id, '❌ ไม่พบรหัสรายการหนังสือค่ะ', true);
           return res.status(200).json({ ok: true });
+        }
+
+        // ป้องกันการกดปุ่มซ้ำบนการ์ดเก่าที่ดำเนินการเสร็จสิ้นไปแล้ว
+        if (action === 'dist_accept' || action === 'dist_ignore' || action === 'dist_propose') {
+          const { data: curRow } = await supabase
+            .from('district_doc_queue')
+            .select('status')
+            .eq('id', queueId)
+            .maybeSingle();
+
+          const curStatus = curRow?.status;
+          if (curStatus === 'ignored') {
+            await answerCallbackQuery(botToken, callbackQuery.id, '⚠️ หนังสือเรื่องนี้ถูกกดข้าม/จัดเก็บไปแล้วค่ะ', true);
+            return res.status(200).json({ ok: true });
+          }
+          if (curStatus === 'proposed') {
+            await answerCallbackQuery(botToken, callbackQuery.id, '⚠️ หนังสือเรื่องนี้ลงรับและส่งเสนอ ผอ. ไปแล้วค่ะ', true);
+            return res.status(200).json({ ok: true });
+          }
+          if (curStatus === 'accepted' && (action === 'dist_accept' || action === 'dist_ignore')) {
+            await answerCallbackQuery(botToken, callbackQuery.id, '⚠️ หนังสือเรื่องนี้ลงรับเข้าระบบไปแล้วค่ะ', true);
+            return res.status(200).json({ ok: true });
+          }
         }
 
         if (action === 'dist_edit_sum') {
@@ -3059,10 +3092,10 @@ export default async function handler(req: any, res: any) {
       return res.status(200).json({ ok: true });
     }
 
-    // --- 3.5 คำสั่งเช็กหนังสือเขต (/check_docs) และเมนูแนะนำคำสั่ง (/menu, /help) เฉพาะแชทส่วนตัว ---
+    // --- 3.5 คำสั่งเช็กหนังสือเขต (/check_docs, /pending_docs) และเมนูแนะนำคำสั่ง (/menu, /help) เฉพาะแชทส่วนตัว ---
     if (
       message?.chat?.type === 'private' &&
-      (lowerText.startsWith('/check_docs') || lowerText.startsWith('/menu') || lowerText.startsWith('/help'))
+      (lowerText.startsWith('/check_docs') || lowerText.startsWith('/pending_docs') || lowerText.startsWith('/menu') || lowerText.startsWith('/help'))
     ) {
       // ลงทะเบียนเมนูแนะนำคำสั่ง (Slash Commands) ในช่องแชท Telegram อัตโนมัติ
       fetchWithTimeout(`https://api.telegram.org/bot${botToken}/setMyCommands`, {
@@ -3071,6 +3104,7 @@ export default async function handler(req: any, res: any) {
         body: JSON.stringify({
           commands: [
             { command: 'check_docs', description: 'เช็กหนังสือเข้าใหม่จากเว็บเขต สพป.พัทลุง เขต 2' },
+            { command: 'pending_docs', description: 'ส่งการ์ดหนังสือที่ยังค้างรอตรวจมาใหม่' },
             { command: 'menu', description: 'แสดงปุ่มคำสั่งและวิธีใช้งานทั้งหมด' },
             { command: 'id', description: 'ดูรหัส Chat ID ของห้องแชทนี้' },
           ],
@@ -3090,9 +3124,18 @@ export default async function handler(req: any, res: any) {
         (['admin', 'director'].includes((senderProfile.role || '').toLowerCase()) ||
           extraPerms.access_administrative === true);
 
-      if (lowerText.startsWith('/check_docs')) {
+      if (lowerText.startsWith('/check_docs') || lowerText.startsWith('/pending_docs')) {
         if (!isAllowedDistrict) {
-          await sendTelegramMessage(botToken, chatId, '❌ ขออภัยค่ะ คำสั่ง <code>/check_docs</code> เฉพาะผู้บริหารหรือเจ้าหน้าที่ธุรการที่ได้รับอนุญาตเท่านั้นค่ะ');
+          await sendTelegramMessage(botToken, chatId, '❌ ขออภัยค่ะ คำสั่งนี้เฉพาะผู้บริหารหรือเจ้าหน้าที่ธุรการที่ได้รับอนุญาตเท่านั้นค่ะ');
+          return res.status(200).json({ ok: true });
+        }
+        if (lowerText.startsWith('/pending_docs')) {
+          await supabase.from('district_doc_queue').insert([{
+            external_id: `CMD_PENDING_${Date.now()}`,
+            status: 'resend_pending_now',
+            requested_by_chat_id: String(chatId),
+          }]);
+          await sendTelegramMessage(botToken, chatId, '📋 <b>กำลังดึงการ์ดหนังสือที่ยังค้างรอตรวจส่งกลับมาให้ค่ะ...</b>');
           return res.status(200).json({ ok: true });
         }
         await supabase.from('district_doc_queue').insert([{
@@ -3106,14 +3149,20 @@ export default async function handler(req: any, res: any) {
 
       // /menu หรือ /help
       const menuMsg =
-        `📋 <b>เมนูคำสั่งระบบสารบรรณ (รร.บ้านควนโคกยา)</b>\n\n` +
+        `📋 <b>เมนูคำสั่งระบบสารบรรณ</b>\n\n` +
         `• /check_docs — เข้าเช็กหนังสือเข้าใหม่จากเว็บเขต สพป.พัทลุง เขต 2\n` +
+        `• /pending_docs — ส่งการ์ดหนังสือที่ยังค้างรอตรวจมาใหม่\n` +
         `• /menu หรือ /help — แสดงเมนูคำสั่งแนะนำ\n` +
         `• /id — แสดงรหัส Chat ID ของห้องแชทนี้\n\n` +
         `หรือพิมพ์ถาม-ตอบเรื่องหนังสือราชการกับน้องชบาได้เลยค่ะ 🌸`;
 
       const menuKeyboard = isAllowedDistrict
-        ? { inline_keyboard: [[{ text: '🔍 เช็กหนังสือเขตเดี๋ยวนี้', callback_data: 'action=dist_check_now' }]] }
+        ? {
+            inline_keyboard: [
+              [{ text: '🔍 เช็กหนังสือเขตเดี๋ยวนี้', callback_data: 'action=dist_check_now' }],
+              [{ text: '📋 ดูเรื่องค้างรอตรวจ', callback_data: 'action=dist_pending_now' }],
+            ]
+          }
         : undefined;
 
       await sendTelegramMessage(botToken, chatId, menuMsg, menuKeyboard);
