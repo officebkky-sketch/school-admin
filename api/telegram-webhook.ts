@@ -1945,6 +1945,97 @@ export default async function handler(req: any, res: any) {
         return res.status(200).json({ ok: true });
       }
 
+      // ============================================================
+      // 🏛️ District Inbox Queue Callbacks (เฉพาะผู้มีสิทธิ์สารบรรณ/ผู้บริหาร)
+      // ============================================================
+      if (action && action.startsWith('dist_')) {
+        const extraPerms = (profileLinked.extra_permissions || {}) as Record<string, any>;
+        const isAllowedDistrict =
+          ['admin', 'director'].includes((profileLinked.role || '').toLowerCase()) ||
+          extraPerms.access_administrative === true;
+
+        if (!isAllowedDistrict) {
+          await answerCallbackQuery(botToken, callbackQuery.id, '❌ ขออภัยค่ะ คำสั่งนี้เฉพาะผู้บริหาร/ธุรการที่ได้รับอนุญาตเท่านั้นค่ะ', true);
+          return res.status(200).json({ ok: true });
+        }
+
+        if (action === 'dist_check_now') {
+          await supabase.from('district_doc_queue').insert([{
+            external_id: `CMD_CHECK_${Date.now()}`,
+            status: 'check_now',
+            requested_by_chat_id: String(callbackChatId),
+          }]);
+          await answerCallbackQuery(botToken, callbackQuery.id, '🔍 กำลังตรวจสอบหนังสือเขตให้ค่ะ...');
+          await sendTelegramMessage(botToken, callbackChatId, '🔍 <b>รับคำสั่งแล้วค่ะ</b> กำลังเข้าไปเช็กหนังสือเข้าใหม่ในเว็บเขต สพป.พัทลุง เขต 2 สักครู่นะคะ...');
+          return res.status(200).json({ ok: true });
+        }
+
+        const queueId = params.get('id');
+        if (!queueId) {
+          await answerCallbackQuery(botToken, callbackQuery.id, '❌ ไม่พบรหัสรายการหนังสือค่ะ', true);
+          return res.status(200).json({ ok: true });
+        }
+
+        if (action === 'dist_edit_sum') {
+          const { data: qRow } = await supabase
+            .from('district_doc_queue')
+            .select('id, subject, ai_summary')
+            .eq('id', queueId)
+            .maybeSingle();
+
+          await supabase
+            .from('district_doc_queue')
+            .update({
+              status: 'editing_summary',
+              requested_by_chat_id: String(callbackChatId),
+              updated_at: new Date().toISOString(),
+            })
+            .eq('id', queueId);
+
+          await answerCallbackQuery(botToken, callbackQuery.id, '✏️ พิมพ์ข้อความสรุปย่อใหม่ส่งมาได้เลยค่ะ');
+          await sendTelegramMessage(
+            botToken,
+            callbackChatId,
+            `✏️ <b>แก้ไขสรุปย่อ</b>\n📌 <b>เรื่อง:</b> ${escapeHtml(qRow?.subject || '-')}\n\n<b>สรุปเดิม:</b> ${escapeHtml(qRow?.ai_summary || '-')}\n\n👇 พิมพ์ข้อความสรุปย่อใหม่ที่ต้องการส่งมาในแชทนี้ได้เลยค่ะ`,
+            { force_reply: true, selective: true }
+          );
+          return res.status(200).json({ ok: true });
+        }
+
+        const nextStatus =
+          action === 'dist_accept'
+            ? 'accept_requested'
+            : action === 'dist_ignore'
+              ? 'ignore_requested'
+              : action === 'dist_files'
+                ? 'send_files_requested'
+                : action === 'dist_propose'
+                  ? 'propose_requested'
+                  : null;
+
+        if (nextStatus) {
+          await supabase
+            .from('district_doc_queue')
+            .update({
+              status: nextStatus,
+              requested_by_chat_id: String(callbackChatId),
+              updated_at: new Date().toISOString(),
+            })
+            .eq('id', queueId);
+
+          const ackText =
+            action === 'dist_accept'
+              ? '⏳ รับคำสั่งลงรับเข้าระบบ + จัดเก็บบนเว็บเขตแล้วค่ะ'
+              : action === 'dist_ignore'
+                ? '⏳ รับคำสั่งข้าม + จัดเก็บบนเว็บเขตแล้วค่ะ'
+                : action === 'dist_propose'
+                  ? '📨 รับคำสั่งเสนอ ผอ. แล้วค่ะ กำลังลงแสตมป์เสนอและส่งแจ้ง ผอ. ให้ค่ะ...'
+                  : '📄 กำลังดึงไฟล์จากเว็บเขตส่งเข้าแชทให้ค่ะ...';
+          await answerCallbackQuery(botToken, callbackQuery.id, ackText);
+          return res.status(200).json({ ok: true });
+        }
+      }
+
       if (action === 'smart_assign_confirm' || action === 'sm_asg') {
         const docId = params.get('doc_id') || params.get('id') || '';
         let teacherId = params.get('t_id') || '';
@@ -2966,6 +3057,135 @@ export default async function handler(req: any, res: any) {
         `🆔 <b>รหัสแชทนี้ (Chat ID):</b> <code>${chatId}</code>\n\n*(คุณครูสามารถคัดลอกเลขตัวนี้ไปกรอกในระบบได้เลยค่ะ)*`
       );
       return res.status(200).json({ ok: true });
+    }
+
+    // --- 3.5 คำสั่งเช็กหนังสือเขต (/check_docs) และเมนูแนะนำคำสั่ง (/menu, /help) เฉพาะแชทส่วนตัว ---
+    if (
+      message?.chat?.type === 'private' &&
+      (lowerText.startsWith('/check_docs') || lowerText.startsWith('/menu') || lowerText.startsWith('/help'))
+    ) {
+      // ลงทะเบียนเมนูแนะนำคำสั่ง (Slash Commands) ในช่องแชท Telegram อัตโนมัติ
+      fetchWithTimeout(`https://api.telegram.org/bot${botToken}/setMyCommands`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          commands: [
+            { command: 'check_docs', description: 'เช็กหนังสือเข้าใหม่จากเว็บเขต สพป.พัทลุง เขต 2' },
+            { command: 'menu', description: 'แสดงปุ่มคำสั่งและวิธีใช้งานทั้งหมด' },
+            { command: 'id', description: 'ดูรหัส Chat ID ของห้องแชทนี้' },
+          ],
+          scope: { type: 'all_private_chats' }
+        })
+      }, 5000).catch(() => {});
+
+      const { data: senderProfile } = await supabase
+        .from('profiles')
+        .select('id, role, extra_permissions')
+        .eq('telegram_chat_id', String(userTelegramId || chatId))
+        .maybeSingle();
+
+      const extraPerms = (senderProfile?.extra_permissions || {}) as Record<string, any>;
+      const isAllowedDistrict =
+        !!senderProfile &&
+        (['admin', 'director'].includes((senderProfile.role || '').toLowerCase()) ||
+          extraPerms.access_administrative === true);
+
+      if (lowerText.startsWith('/check_docs')) {
+        if (!isAllowedDistrict) {
+          await sendTelegramMessage(botToken, chatId, '❌ ขออภัยค่ะ คำสั่ง <code>/check_docs</code> เฉพาะผู้บริหารหรือเจ้าหน้าที่ธุรการที่ได้รับอนุญาตเท่านั้นค่ะ');
+          return res.status(200).json({ ok: true });
+        }
+        await supabase.from('district_doc_queue').insert([{
+          external_id: `CMD_CHECK_${Date.now()}`,
+          status: 'check_now',
+          requested_by_chat_id: String(chatId),
+        }]);
+        await sendTelegramMessage(botToken, chatId, '🔍 <b>รับคำสั่งแล้วค่ะ!</b> กำลังเข้าไปเช็กหนังสือเข้าใหม่ในเว็บเขต สพป.พัทลุง เขต 2 สักครู่นะคะ...');
+        return res.status(200).json({ ok: true });
+      }
+
+      // /menu หรือ /help
+      const menuMsg =
+        `📋 <b>เมนูคำสั่งระบบสารบรรณ (รร.บ้านควนโคกยา)</b>\n\n` +
+        `• /check_docs — เข้าเช็กหนังสือเข้าใหม่จากเว็บเขต สพป.พัทลุง เขต 2\n` +
+        `• /menu หรือ /help — แสดงเมนูคำสั่งแนะนำ\n` +
+        `• /id — แสดงรหัส Chat ID ของห้องแชทนี้\n\n` +
+        `หรือพิมพ์ถาม-ตอบเรื่องหนังสือราชการกับน้องชบาได้เลยค่ะ 🌸`;
+
+      const menuKeyboard = isAllowedDistrict
+        ? { inline_keyboard: [[{ text: '🔍 เช็กหนังสือเขตเดี๋ยวนี้', callback_data: 'action=dist_check_now' }]] }
+        : undefined;
+
+      await sendTelegramMessage(botToken, chatId, menuMsg, menuKeyboard);
+      return res.status(200).json({ ok: true });
+    }
+
+    // --- 3.6 รับข้อความสรุปย่อใหม่จากผู้ใช้เมื่ออยู่ในโหมด editing_summary ---
+    if (message?.chat?.type === 'private' && rawText && !rawText.startsWith('/')) {
+      const { data: editingRow } = await supabase
+        .from('district_doc_queue')
+        .select('id, subject, incoming_doc_id, updated_at')
+        .eq('status', 'editing_summary')
+        .eq('requested_by_chat_id', String(chatId))
+        .order('updated_at', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+
+      if (editingRow) {
+        const nextQueueStatus = editingRow.incoming_doc_id ? 'accepted' : 'pending_review';
+        await supabase
+          .from('district_doc_queue')
+          .update({
+            ai_summary: rawText,
+            status: nextQueueStatus,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', editingRow.id);
+
+        if (editingRow.incoming_doc_id) {
+          const { data: incDoc } = await supabase
+            .from('incoming_docs')
+            .select('remark')
+            .eq('id', editingRow.incoming_doc_id)
+            .maybeSingle();
+
+          let remarkObj: Record<string, any> = {};
+          try {
+            if (incDoc?.remark) {
+              remarkObj = typeof incDoc.remark === 'string' ? JSON.parse(incDoc.remark) : incDoc.remark;
+            }
+          } catch {
+            remarkObj = {};
+          }
+          remarkObj.proposal_summary = rawText;
+          await supabase
+            .from('incoming_docs')
+            .update({ remark: JSON.stringify(remarkObj) })
+            .eq('id', editingRow.incoming_doc_id);
+        }
+
+        const afterEditKb = editingRow.incoming_doc_id
+          ? {
+              inline_keyboard: [[
+                { text: '📨 เสนอ ผอ. ทันที', callback_data: `action=dist_propose&id=${editingRow.id}` },
+                { text: '✏️ แก้ไขสรุปย่ออีกครั้ง', callback_data: `action=dist_edit_sum&id=${editingRow.id}` },
+              ]]
+            }
+          : {
+              inline_keyboard: [[
+                { text: '✅ ลงรับเข้าระบบ', callback_data: `action=dist_accept&id=${editingRow.id}` },
+                { text: '✏️ แก้ไขสรุปย่ออีกครั้ง', callback_data: `action=dist_edit_sum&id=${editingRow.id}` },
+              ]]
+            };
+
+        await sendTelegramMessage(
+          botToken,
+          chatId,
+          `✅ <b>บันทึกสรุปย่อใหม่เรียบร้อยแล้วค่ะ!</b>\n📌 <b>เรื่อง:</b> ${escapeHtml(editingRow.subject || '-')}\n📝 <b>สรุปใหม่:</b> ${escapeHtml(rawText)}`,
+          afterEditKb
+        );
+        return res.status(200).json({ ok: true });
+      }
     }
 
     // --- 4. ดำเนินการผูกบัญชีด้วย Deep Linking (/start auth_<base64_email>) ---

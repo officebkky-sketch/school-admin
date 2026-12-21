@@ -1,0 +1,959 @@
+#!/usr/bin/env python3
+"""
+District Watcher Script (เฉพาะโรงเรียนบ้านควนโคกยา)
+เฝ้าดูและลงรับหนังสืออัตโนมัติจากเว็บเขต สพป.พัทลุง เขต 2 (My Office V9)
+ผ่าน Chrome CDP Port 9223 + Supabase Queue + Telegram Bot
+"""
+
+import argparse
+import base64
+import glob
+import json
+import logging
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import requests
+import urllib3
+from playwright.sync_api import sync_playwright
+
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+# ─── Configuration ──────────────────────────────────────────────────────
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+TARGET_URL = "https://office.phatthalung2.go.th/2569/index.php?name=tkk4&category=20"
+BASE_OFFICE_URL = "https://office.phatthalung2.go.th/2569/"
+CDP_PORT = 9223
+CDP_URL = f"http://127.0.0.1:{CDP_PORT}"
+CHROME_PATH = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+USER_DATA_DIR = r"C:\Users\bkky9\.myoffice_browser_data"
+
+FLASH_FIRST_MODELS = [
+    "gemini-3.1-flash-lite",
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-2.5-flash",
+]
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    handlers=[logging.StreamHandler(sys.stdout)],
+)
+log = logging.getLogger("district_watcher")
+
+
+# ─── Env Loader ─────────────────────────────────────────────────────────
+def load_supabase_config(custom_env_file: Optional[str] = None) -> Dict[str, str]:
+    sb_url = os.getenv("SUPABASE_URL") or os.getenv("VITE_SUPABASE_URL") or ""
+    service_key = os.getenv("SUPABASE_SERVICE_ROLE_KEY") or ""
+    anon_key = os.getenv("VITE_SUPABASE_ANON_KEY") or os.getenv("SUPABASE_ANON_KEY") or ""
+    gas_url = os.getenv("VITE_GAS_URL") or os.getenv("GAS_URL") or ""
+
+    if custom_env_file:
+        env_files = [str(Path(custom_env_file) if Path(custom_env_file).is_absolute() else (PROJECT_ROOT / custom_env_file))]
+    else:
+        env_files = [str(PROJECT_ROOT / ".env.watcher.local")] + sorted(glob.glob(str(PROJECT_ROOT / ".env*")))
+    for f in env_files:
+        if not Path(f).exists():
+            continue
+        try:
+            text = Path(f).read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            continue
+        if not gas_url:
+            m_gas = re.search(r"^(?:VITE_GAS_URL|GAS_URL)\s*=\s*([^\r\n]+)", text, re.M)
+            if m_gas:
+                gas_url = m_gas.group(1).strip().strip('"').strip("'")
+        if not sb_url:
+            for k in ("SUPABASE_URL", "VITE_SUPABASE_URL"):
+                m = re.search(rf"^{k}\s*=\s*([^\r\n]+)", text, re.M)
+                if m:
+                    val = m.group(1).strip().strip('"').strip("'")
+                    if val.startswith("http"):
+                        sb_url = val
+                        break
+        if not service_key:
+            m_srv = re.search(r"^SUPABASE_SERVICE_ROLE_KEY\s*=\s*([^\r\n]+)", text, re.M)
+            if m_srv:
+                val = m_srv.group(1).strip().strip('"').strip("'")
+                if len(val) > 20:
+                    service_key = val
+        if not anon_key:
+            for k in ("VITE_SUPABASE_ANON_KEY", "SUPABASE_ANON_KEY"):
+                m = re.search(rf"^{k}\s*=\s*([^\r\n]+)", text, re.M)
+                if m:
+                    val = m.group(1).strip().strip('"').strip("'")
+                    if len(val) > 20:
+                        anon_key = val
+                        break
+
+    sb_key = service_key or anon_key
+    return {"url": sb_url.rstrip("/"), "key": sb_key, "gas_url": gas_url}
+
+
+# ─── Supabase REST Helper ───────────────────────────────────────────────
+class SupabaseRest:
+    def __init__(self, url: str, key: str, default_gas_url: str = ""):
+        self.url = url.rstrip("/")
+        self.default_gas_url = default_gas_url
+        self.headers = {
+            "apikey": key,
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "application/json",
+            "Prefer": "return=representation",
+        }
+
+    def select(self, table: str, query: str = "") -> List[Dict[str, Any]]:
+        resp = requests.get(f"{self.url}/rest/v1/{table}?{query}", headers=self.headers, timeout=15)
+        resp.raise_for_status()
+        return resp.json()
+
+    def insert(self, table: str, payload: Dict[str, Any]) -> List[Dict[str, Any]]:
+        resp = requests.post(f"{self.url}/rest/v1/{table}", headers=self.headers, json=payload, timeout=15)
+        resp.raise_for_status()
+        return resp.json()
+
+    def update(self, table: str, match_query: str, payload: Dict[str, Any]) -> List[Dict[str, Any]]:
+        resp = requests.patch(f"{self.url}/rest/v1/{table}?{match_query}", headers=self.headers, json=payload, timeout=15)
+        resp.raise_for_status()
+        return resp.json()
+
+    def delete(self, table: str, match_query: str) -> None:
+        resp = requests.delete(f"{self.url}/rest/v1/{table}?{match_query}", headers=self.headers, timeout=15)
+        resp.raise_for_status()
+
+
+# ─── Chrome CDP Helper ──────────────────────────────────────────────────
+def is_cdp_alive() -> bool:
+    try:
+        with urllib.request.urlopen(f"{CDP_URL}/json/version", timeout=2) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def ensure_chrome_running() -> None:
+    if is_cdp_alive():
+        return
+    log.info("Chrome CDP port %s ยังไม่เปิด กำลังเปิด My Office Browser...", CDP_PORT)
+    cmd = [
+        CHROME_PATH,
+        f"--remote-debugging-port={CDP_PORT}",
+        f"--user-data-dir={USER_DATA_DIR}",
+        TARGET_URL,
+    ]
+    subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(15):
+        if is_cdp_alive():
+            time.sleep(2)
+            return
+        time.sleep(1)
+    raise RuntimeError("ไม่สามารถเชื่อมต่อ Chrome CDP Port 9223 ได้")
+
+
+def get_active_page(p):
+    ensure_chrome_running()
+    browser = p.chromium.connect_over_cdp(CDP_URL)
+    context = browser.contexts[0]
+    page = context.pages[0] if context.pages else context.new_page()
+    return browser, context, page
+
+
+# ─── Telegram Helpers ───────────────────────────────────────────────────
+def send_telegram_message(bot_token: str, chat_id: str, text: str, reply_markup: Optional[Dict] = None) -> None:
+    if not bot_token or not chat_id:
+        return
+    payload: Dict[str, Any] = {
+        "chat_id": chat_id,
+        "text": text[:4000],
+        "parse_mode": "HTML",
+    }
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
+    try:
+        r = requests.post(f"https://api.telegram.org/bot{bot_token}/sendMessage", json=payload, timeout=15)
+        if not r.ok:
+            log.warning("Telegram sendMessage warning: %s", r.text[:200])
+    except Exception as e:
+        log.warning("Telegram sendMessage error: %s", e)
+
+
+def send_telegram_document(bot_token: str, chat_id: str, filename: str, content_bytes: bytes, caption: str = "") -> None:
+    if not bot_token or not chat_id:
+        return
+    files = {"document": (filename, content_bytes, "application/pdf")}
+    data = {"chat_id": chat_id, "caption": caption[:1000]}
+    r = requests.post(f"https://api.telegram.org/bot{bot_token}/sendDocument", data=data, files=files, timeout=30)
+    if not r.ok:
+        log.warning("Telegram sendDocument error: %s", r.text[:200])
+
+
+# ─── Gemini AI Summary (Flash-First) ────────────────────────────────────
+META_CACHE_PATH = PROJECT_ROOT / "scripts" / "district_meta_cache.json"
+
+
+def save_cover_end_page(external_id: str, cover_end_page: int) -> None:
+    try:
+        data = json.loads(META_CACHE_PATH.read_text(encoding="utf-8")) if META_CACHE_PATH.exists() else {}
+        data[external_id] = {"cover_end_page": int(cover_end_page)}
+        META_CACHE_PATH.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def detect_cover_end_page_from_pdf(pdf_bytes: bytes) -> Optional[int]:
+    """ตรวจหาหน้าจบของหนังสือนำจากคำลงท้ายหนังสือราชการไทย (แม่นยำ 100%)"""
+    try:
+        import fitz
+
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        if len(doc) <= 1:
+            return 1
+        end_markers = ("ขอแสดงความนับถือ", "จึงเรียนมาเพื่อ", "ปฏิบัติราชการแทน", "ผู้อำนวยการสำนักงานเขต")
+        max_scan = min(len(doc), 4)
+        for idx in range(max_scan):
+            txt = (doc[idx].get_text("text") or "").strip()
+            if any(m in txt for m in end_markers):
+                return idx + 1
+    except Exception:
+        pass
+    return None
+
+
+def get_cover_end_page(external_id: str, pdf_bytes: Optional[bytes] = None) -> int:
+    # 1. ตรวจจากข้อความจริงใน PDF ก่อน (แม่นยำกว่า และไม่เพี้ยนจาก cache)
+    if pdf_bytes:
+        detected = detect_cover_end_page_from_pdf(pdf_bytes)
+        if detected:
+            return detected
+
+    # 2. ใช้ค่าที่ AI วิเคราะห์ไว้ (รองรับกรณี PDF เป็นไฟล์สแกนรูปภาพล้วนไม่มี Text)
+    try:
+        if META_CACHE_PATH.exists():
+            data = json.loads(META_CACHE_PATH.read_text(encoding="utf-8"))
+            if external_id in data and data[external_id].get("cover_end_page"):
+                return max(1, int(data[external_id]["cover_end_page"]))
+    except Exception:
+        pass
+    return 1
+
+
+def extract_first_n_pages_pdf(pdf_bytes: bytes, max_pages: int = 2) -> bytes:
+    """ตัดเฉพาะ N หน้าแรกของ PDF เพื่อส่ง Gemini แบบประหยัดโทเคนสูงสุด"""
+    try:
+        import fitz
+        src = fitz.open(stream=pdf_bytes, filetype="pdf")
+        if len(src) <= max_pages:
+            return pdf_bytes
+        dst = fitz.open()
+        dst.insert_pdf(src, from_page=0, to_page=max_pages - 1)
+        return dst.tobytes(garbage=3, deflate=True)
+    except Exception:
+        return pdf_bytes
+
+
+def summarize_pdf_with_gemini(
+    pdf_bytes: bytes,
+    subject: str,
+    api_key_raw: str,
+    teachers: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    keys = [k.strip() for k in re.split(r"[\n,;\s]+", api_key_raw or "") if k.strip()]
+    if not keys or not pdf_bytes:
+        return {"summary": subject[:160], "teacher_id": None, "teacher_name": None, "cover_end_page": 1}
+
+    teachers_str = "\n".join(
+        f"{t.get('id')}|{t.get('prefix','')}{t.get('first_name','')} {t.get('last_name','')}|{t.get('department','-')}"
+        for t in teachers
+    )
+
+    prompt = (
+        "วิเคราะห์หนังสือราชการนี้แบบสั้นกระชับ ตอบเป็น JSON เท่านั้น:\n"
+        '{"summary":"สรุปสาระสำคัญและสิ่งที่ต้องทำ 1-2 ประโยค","suggested_teacher_id":"ID ครูที่เหมาะสมหรือ null","suggested_teacher_name":"ชื่อครูหรือ null","cover_end_page":1}\n'
+        "หมายเหตุ cover_end_page: ระบุเลขหน้าสุดท้ายของตัวหนังสือนำ/สั่งการ (1 หรือ 2) ที่มีลงชื่อผู้ส่ง หากหน้า 2 เป็นสิ่งที่ส่งมาด้วย/กำหนดการ/รายชื่อ/ตาราง ให้ตอบ 1\n"
+        f"หัวข้อ: {subject}\n"
+        f"รายชื่อครู:\n{teachers_str}"
+    )
+
+    sliced_pdf = extract_first_n_pages_pdf(pdf_bytes, max_pages=2)
+    b64_pdf = base64.b64encode(sliced_pdf).decode("ascii")
+    payload_contents = [{"parts": [{"inline_data": {"mime_type": "application/pdf", "data": b64_pdf}}, {"text": prompt}]}]
+
+    for model in FLASH_FIRST_MODELS:
+        gen_cfg: Dict[str, Any] = {
+            "temperature": 0.1,
+            "maxOutputTokens": 450,
+            "response_mime_type": "application/json",
+        }
+        if model.startswith("gemini-2.5"):
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+        try:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={keys[0]}"
+            resp = requests.post(url, json={"contents": payload_contents, "generationConfig": gen_cfg}, timeout=15)
+            if resp.ok:
+                data = resp.json()
+                text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+                m = re.search(r"\{[\s\S]*\}", text)
+                if m:
+                    parsed = json.loads(m.group(0))
+                    try:
+                        cep = int(parsed.get("cover_end_page") or 1)
+                        cep = 1 if cep < 1 else (2 if cep > 2 else cep)
+                    except Exception:
+                        cep = 1
+                    return {
+                        "summary": (parsed.get("summary") or subject)[:350],
+                        "teacher_id": parsed.get("suggested_teacher_id"),
+                        "teacher_name": parsed.get("suggested_teacher_name"),
+                        "cover_end_page": cep,
+                    }
+        except Exception as e:
+            log.warning("Gemini fallback from %s: %s", model, e)
+
+    return {"summary": subject[:160], "teacher_id": None, "teacher_name": None, "cover_end_page": 1}
+
+
+# ─── Web Scraping & Archiving on My Office ──────────────────────────────
+def scrape_district_docs(page) -> List[Dict[str, Any]]:
+    page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=45000)
+    page.wait_for_timeout(800)
+
+    body_text = page.inner_text("body")
+    if "เข้าสู่ระบบ" in body_text and "แฟ้มหนังสือราชการ" not in body_text and "หนังสือราชการเข้าใหม่" not in body_text:
+        raise RuntimeError("Session เว็บเขตหมดอายุ กรุณาล็อกอินในหน้าต่าง Chrome (My Office เขต 2) อีกครั้ง")
+
+    items = page.evaluate(
+        """() => {
+            const out = [];
+            const forms = document.querySelectorAll('form[action*="name=tkk4"][action*="file=comment"]');
+            for (const form of forms) {
+                const tr = form.closest('tr');
+                if (!tr) continue;
+                const tds = tr.querySelectorAll('td');
+                if (tds.length < 4) continue;
+                const action = form.getAttribute('action') || '';
+                const idMatch = action.match(/id=(\\d+)/);
+                const yearInput = form.querySelector('input[name="YEAR"]');
+                const yearVal = yearInput ? yearInput.value : '2569';
+                if (!idMatch) continue;
+
+                const docNumber = (tds[0].innerText || '').replace(/\\u00a0/g, ' ').trim();
+                const col1Text = (tds[1].innerText || '').replace(/\\u00a0/g, ' ').trim();
+                const rawSubjectLine = col1Text.split('\\n')[0].split('เอกสาร :')[0].trim();
+                const subjectLine = rawSubjectLine
+                    .replace(/\\s*(ลว\\.?|ลงวันที่)\\s*\\d{1,2}.*$/i, '')
+                    .replace(/\\s+/g, ' ')
+                    .trim();
+                const senderInfo = (tds[2].innerText || '').replace(/\\s+/g, ' ').trim();
+
+                const links = Array.from(tds[1].querySelectorAll('a')).map(a => ({
+                    name: (a.innerText || '').trim(),
+                    href: a.getAttribute('href') || ''
+                })).filter(x => x.href);
+
+                out.push({
+                    doc_id: idMatch[1],
+                    year: yearVal,
+                    external_id: `${yearVal}_${idMatch[1]}`,
+                    doc_number: docNumber,
+                    subject: subjectLine,
+                    sender_info: senderInfo,
+                    links
+                });
+            }
+            return out;
+        }"""
+    )
+
+    for it in items:
+        links = it.pop("links", [])
+        full_links = [
+            {
+                "name": lk["name"] or f"ไฟล์_{idx+1}",
+                "url": lk["href"] if lk["href"].startswith("http") else f"{BASE_OFFICE_URL}{lk['href'].lstrip('/')}",
+            }
+            for idx, lk in enumerate(links)
+        ]
+        it["main_pdf_url"] = full_links[0]["url"] if full_links else ""
+        it["attachment_urls"] = full_links[1:] if len(full_links) > 1 else []
+
+    return items
+
+
+def click_archive_on_district_web(page, external_id: str) -> bool:
+    doc_id = external_id.split("_")[-1]
+    for attempt in range(2):
+        try:
+            page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=45000)
+            break
+        except Exception:
+            if attempt == 1:
+                raise
+            time.sleep(2)
+    page.wait_for_timeout(500)
+
+    selector = f'form[action*="id={doc_id}"] input[type="submit"][value="จัดเก็บ"]'
+    btn = page.locator(selector).first
+    if btn.count() == 0:
+        log.warning("ไม่พบปุ่มจัดเก็บสำหรับ ID %s บนเว็บเขต (อาจถูกจัดเก็บไปแล้ว)", doc_id)
+        return False
+
+    btn.click()
+    page.wait_for_load_state("domcontentloaded", timeout=15000)
+    page.wait_for_timeout(500)
+    log.info("คลิกปุ่ม 'จัดเก็บ' บนเว็บเขตสำหรับ ID %s สำเร็จ", doc_id)
+    return True
+
+
+def download_via_browser(context, url: str) -> bytes:
+    cookies = {c["name"]: c["value"] for c in context.cookies()}
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+    resp = requests.get(url, cookies=cookies, headers=headers, verify=False, timeout=30)
+    if not resp.ok:
+        raise RuntimeError(f"ดาวน์โหลดไฟล์ล้มเหลว HTTP {resp.status_code}: {url}")
+    return resp.content
+
+
+def strip_trailing_blank_pages(pdf_bytes: bytes) -> bytes:
+    """ตัดหน้าเปล่าท้ายไฟล์ PDF ออกอัตโนมัติ (รองรับทั้ง PDF ข้อความและไฟล์สแกน)"""
+    try:
+        import fitz
+
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        removed = 0
+        while len(doc) > 1:
+            last_idx = len(doc) - 1
+            page = doc[last_idx]
+            text = (page.get_text("text") or "").strip()
+            if len(text) > 15:
+                break
+
+            # ตรวจระดับพิกเซล (ลดสเกล 0.3 เพื่อความเร็ว)
+            pix = page.get_pixmap(matrix=fitz.Matrix(0.3, 0.3), colorspace=fitz.csGRAY, alpha=False)
+            samples = pix.samples
+            total = len(samples)
+            if total > 0:
+                dark_pixels = sum(1 for b in samples if b < 235)
+                ink_ratio = dark_pixels / total
+                if ink_ratio >= 0.002:
+                    break
+
+            doc.delete_page(last_idx)
+            removed += 1
+
+        if removed > 0:
+            log.info("ตรวจพบและตัดหน้าเปล่าท้าย PDF ออก %d หน้า (เหลือ %d หน้า)", removed, len(doc))
+            return doc.tobytes(garbage=3, deflate=True)
+    except Exception as e:
+        log.warning("ข้ามการตรวจหน้าเปล่า PDF: %s", e)
+    return pdf_bytes
+
+
+def stamp_pdf_bytes(pdf_bytes: bytes, meta: Dict[str, Any]) -> tuple[bytes, Dict[str, Any]]:
+    import tempfile
+    cleaned_pdf = strip_trailing_blank_pages(pdf_bytes)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        in_pdf = Path(tmpdir) / "in.pdf"
+        out_pdf = Path(tmpdir) / "out.pdf"
+        meta_json = Path(tmpdir) / "meta.json"
+        in_pdf.write_bytes(cleaned_pdf)
+        meta_json.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+
+        proc = subprocess.run(
+            ["node", str(PROJECT_ROOT / "scripts" / "stamp_pdf.ts"), str(in_pdf), str(out_pdf), str(meta_json)],
+            cwd=str(PROJECT_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if proc.returncode != 0 or not out_pdf.exists():
+            raise RuntimeError(f"Stamp PDF failed: {proc.stderr or proc.stdout}")
+        info = json.loads(proc.stdout.strip().splitlines()[-1])
+        return out_pdf.read_bytes(), info
+
+
+def upload_to_gas_drive(gas_url: str, filename: str, pdf_bytes: bytes, year_be: int) -> str:
+    if not gas_url:
+        raise RuntimeError("ไม่พบ gas_url ในตาราง settings")
+    payload = {
+        "folder": "incoming",
+        "filename": filename,
+        "mimeType": "application/pdf",
+        "base64": base64.b64encode(pdf_bytes).decode("ascii"),
+        "year": year_be,
+        "doc_date": datetime.now().strftime("%Y-%m-%d"),
+    }
+    resp = requests.post(gas_url, json=payload, timeout=45)
+    resp.raise_for_status()
+    data = resp.json()
+    if data.get("status") == "success" and data.get("url"):
+        return data["url"]
+    raise RuntimeError(f"GAS Upload ไม่สำเร็จ: {data}")
+
+
+# ─── Context & Permissions Fetcher ──────────────────────────────────────
+def fetch_runtime_context(sb: SupabaseRest) -> Dict[str, Any]:
+    settings_rows = sb.select("settings", "select=*&limit=1")
+    settings = settings_rows[0] if settings_rows else {}
+
+    teachers = sb.select("teachers", "select=id,prefix,first_name,last_name,position,department,telegram_chat_id&status=eq.active")
+    profiles = sb.select("profiles", "select=id,display_name,role,telegram_chat_id,signature_url,extra_permissions")
+
+    allowed_chats: List[str] = []
+    director_chats: List[str] = []
+    profiles_by_chat: Dict[str, Dict[str, Any]] = {}
+    dir_ids = {str(settings.get("director_id") or ""), str(settings.get("acting_director_id") or "")} - {""}
+    for prof in profiles:
+        chat_id = str(prof.get("telegram_chat_id") or "").strip()
+        if not chat_id:
+            continue
+        profiles_by_chat[chat_id] = prof
+        role = (prof.get("role") or "").lower()
+        extra = prof.get("extra_permissions") or {}
+        if role in ("admin", "director") or extra.get("access_administrative") is True:
+            if chat_id not in allowed_chats:
+                allowed_chats.append(chat_id)
+        if role == "director" or extra.get("is_acting_director") is True or str(prof.get("id") or "") in dir_ids:
+            if chat_id not in director_chats:
+                director_chats.append(chat_id)
+
+    # Fallback กรณีตาราง profiles ติด RLS เมื่อใช้ anon key: ดึงจากตาราง teachers ที่มี telegram_chat_id
+    for t in teachers:
+        t_chat = str(t.get("telegram_chat_id") or "").strip()
+        if not t_chat:
+            continue
+        t_name = f"{t.get('prefix') or ''}{t.get('first_name') or ''} {t.get('last_name') or ''}".strip()
+        if t_chat not in profiles_by_chat:
+            profiles_by_chat[t_chat] = {"display_name": t_name, "signature_url": ""}
+        pos_dept = f"{t.get('position') or ''} {t.get('department') or ''}"
+        if not allowed_chats or any(k in pos_dept for k in ("ผู้อำนวยการ", "ธุรการ", "สารบรรณ", "บริหารทั่วไป")):
+            if t_chat not in allowed_chats:
+                allowed_chats.append(t_chat)
+        if "ผู้อำนวยการ" in pos_dept and t_chat not in director_chats:
+            director_chats.append(t_chat)
+
+    raw_group_id = settings.get("telegram_group_id") or ""
+    group_parts = [p.strip() for p in raw_group_id.split("|")]
+    proposal_group_id = (group_parts[1] if len(group_parts) > 1 and group_parts[1] else (group_parts[0] if group_parts else ""))
+
+    proposal_targets: List[str] = []
+    if proposal_group_id:
+        proposal_targets.append(proposal_group_id)
+    for dc in director_chats:
+        if dc not in proposal_targets:
+            proposal_targets.append(dc)
+
+    return {
+        "bot_token": settings.get("telegram_bot_token") or "",
+        "gemini_key": settings.get("ai_cowork_api_key") or settings.get("gemini_api_key") or "",
+        "gas_url": settings.get("gas_url") or settings.get("gas_webhook_url") or settings.get("google_script_url") or sb.default_gas_url,
+        "teachers": teachers,
+        "allowed_chats": allowed_chats,
+        "director_chats": director_chats or allowed_chats,
+        "proposal_targets": proposal_targets or allowed_chats,
+        "profiles_by_chat": profiles_by_chat,
+    }
+
+
+# ─── Core Sync & Queue Handlers ─────────────────────────────────────────
+def sync_district_docs(sb: SupabaseRest, context, page, force_notify: bool = False, reply_chat_id: Optional[str] = None) -> None:
+    ctx_data = fetch_runtime_context(sb)
+    bot_token = ctx_data["bot_token"]
+    target_chats = [reply_chat_id] if reply_chat_id else ctx_data["allowed_chats"]
+
+    docs = scrape_district_docs(page)
+    existing_rows = sb.select("district_doc_queue", "select=external_id")
+    existing_ids = {r["external_id"] for r in existing_rows}
+
+    new_count = 0
+    for d in docs:
+        if d["external_id"] in existing_ids:
+            continue
+
+        ai_info = {"summary": d["subject"], "teacher_id": None, "teacher_name": None, "cover_end_page": 1}
+        if d["main_pdf_url"]:
+            try:
+                pdf_bytes = download_via_browser(context, d["main_pdf_url"])
+                ai_info = summarize_pdf_with_gemini(pdf_bytes, d["subject"], ctx_data["gemini_key"], ctx_data["teachers"])
+                save_cover_end_page(d["external_id"], ai_info.get("cover_end_page", 1))
+            except Exception as e:
+                log.warning("อ่าน/สรุป PDF ไม่สำเร็จ (%s): %s", d["external_id"], e)
+
+        inserted = sb.insert(
+            "district_doc_queue",
+            {
+                "external_id": d["external_id"],
+                "doc_number": d["doc_number"],
+                "subject": d["subject"],
+                "sender_info": d["sender_info"],
+                "main_pdf_url": d["main_pdf_url"],
+                "attachment_urls": d["attachment_urls"],
+                "ai_summary": ai_info["summary"],
+                "suggested_teacher_id": ai_info["teacher_id"],
+                "suggested_teacher_name": ai_info["teacher_name"],
+                "status": "pending_review",
+            },
+        )
+        row = inserted[0]
+        row_id = row["id"]
+        new_count += 1
+
+        att_count = len(d["attachment_urls"])
+        att_note = f"📎 <b>ไฟล์แนบ:</b> {att_count} ไฟล์\n" if att_count > 0 else ""
+        teacher_note = f"👤 <b>แนะผู้รับผิดชอบ:</b> {ai_info['teacher_name']}\n" if ai_info.get("teacher_name") else ""
+        msg_text = (
+            f"📥 <b>หนังสือเขตเข้าใหม่ (สพป.พัทลุง เขต 2)</b>\n"
+            f"🔢 <b>เลขหนังสือ:</b> {d['doc_number']}\n"
+            f"📌 <b>เรื่อง:</b> {d['subject']}\n"
+            f"🏢 <b>ผู้ส่ง:</b> {d['sender_info']}\n"
+            f"{att_note}"
+            f"🤖 <b>สรุปย่อ:</b> {ai_info['summary']}\n"
+            f"{teacher_note}"
+            f"\nกรุณาเลือกดำเนินการด้านล่างค่ะ 👇"
+        )
+        keyboard = {
+            "inline_keyboard": [
+                [
+                    {"text": "✅ ลงรับเข้าระบบ", "callback_data": f"action=dist_accept&id={row_id}"},
+                    {"text": "⏭️ ไม่เกี่ยวข้อง (ข้าม)", "callback_data": f"action=dist_ignore&id={row_id}"},
+                ],
+                [{"text": "📄 ส่งไฟล์ให้อ่านในแชท", "callback_data": f"action=dist_files&id={row_id}"}],
+            ]
+        }
+        for cid in target_chats:
+            send_telegram_message(bot_token, cid, msg_text, keyboard)
+
+    if force_notify and new_count == 0 and target_chats:
+        for cid in target_chats:
+            send_telegram_message(bot_token, cid, "✅ ตรวจสอบเว็บเขตเรียบร้อยแล้ว ขณะนี้ไม่มีหนังสือเข้าใหม่เพิ่มเติมค่ะ")
+
+
+def process_pending_actions(sb: SupabaseRest, context, page) -> None:
+    ctx_data = fetch_runtime_context(sb)
+    bot_token = ctx_data["bot_token"]
+
+    # 1. check_now triggers from /check_docs
+    checks = sb.select("district_doc_queue", "select=id,requested_by_chat_id&status=eq.check_now")
+    for c in checks:
+        sb.delete("district_doc_queue", f"id=eq.{c['id']}")
+        try:
+            sync_district_docs(sb, context, page, force_notify=True, reply_chat_id=c.get("requested_by_chat_id"))
+        except Exception as e:
+            if c.get("requested_by_chat_id"):
+                send_telegram_message(bot_token, c["requested_by_chat_id"], f"❌ ตรวจสอบเว็บเขตไม่สำเร็จ: {e}")
+
+    # 2. send_files_requested
+    file_reqs = sb.select("district_doc_queue", "select=*&status=eq.send_files_requested")
+    for row in file_reqs:
+        cid = row.get("requested_by_chat_id")
+        try:
+            if row.get("main_pdf_url"):
+                b = download_via_browser(context, row["main_pdf_url"])
+                send_telegram_document(bot_token, cid, f"{row['external_id']}_main.pdf", b, f"📄 หนังสือนำ: {row['doc_number']}")
+            for idx, att in enumerate(row.get("attachment_urls") or []):
+                b = download_via_browser(context, att["url"])
+                send_telegram_document(bot_token, cid, f"{row['external_id']}_att{idx+1}.pdf", b, f"📎 {att.get('name', 'ไฟล์แนบ')}")
+            sb.update("district_doc_queue", f"id=eq.{row['id']}", {"status": "pending_review", "updated_at": datetime.now(timezone.utc).isoformat()})
+        except Exception as e:
+            log.error("ส่งไฟล์ล้มเหลว (%s): %s", row["id"], e)
+            sb.update("district_doc_queue", f"id=eq.{row['id']}", {"status": "pending_review", "error_message": str(e)})
+            send_telegram_message(bot_token, cid, f"❌ ส่งไฟล์ไม่สำเร็จ: {e}")
+
+    # 3. accept_requested
+    accept_reqs = sb.select("district_doc_queue", "select=*&status=eq.accept_requested")
+    for row in accept_reqs:
+        cid = row.get("requested_by_chat_id")
+        try:
+            now_be = datetime.now().year + 543
+            now_date = datetime.now().strftime("%Y-%m-%d")
+            now_time = datetime.now().strftime("%H:%M")
+
+            # Next doc_sequence for current Buddhist year
+            seq_rows = sb.select("incoming_docs", f"select=doc_sequence&doc_year=eq.{now_be}&order=doc_sequence.desc&limit=1")
+            next_seq = (int(seq_rows[0]["doc_sequence"]) + 1) if seq_rows and seq_rows[0].get("doc_sequence") else 1
+
+            # Download, stamp receipt + proposal, then upload main PDF to Google Drive
+            main_drive_url = ""
+            stamp_positions: Dict[str, Any] = {}
+            if row.get("main_pdf_url"):
+                raw_pdf = download_via_browser(context, row["main_pdf_url"])
+                try:
+                    stamped_pdf, stamp_positions = stamp_pdf_bytes(
+                        raw_pdf,
+                        {
+                            "docNumber": str(next_seq),
+                            "date": now_date,
+                            "time": now_time,
+                            "urgency": "ปกติ",
+                            "summary": row.get("ai_summary") or row.get("subject") or "โปรดดูรายละเอียดตามหนังสือ",
+                            "proposal": "เพื่อโปรดพิจารณาและมอบหมายผู้รับผิดชอบ",
+                            "signer": "นายไพโรจน์ มากแก้ว",
+                        },
+                    )
+                except Exception as stamp_err:
+                    log.warning("ประทับตรา PDF ไม่สำเร็จ ใช้ไฟล์ต้นฉบับแทน: %s", stamp_err)
+                    stamped_pdf = raw_pdf
+                main_drive_url = upload_to_gas_drive(ctx_data["gas_url"], f"district_{row['external_id']}_main.pdf", stamped_pdf, now_be)
+
+            att_drive_urls: List[str] = []
+            for idx, att in enumerate(row.get("attachment_urls") or []):
+                b = download_via_browser(context, att["url"])
+                u = upload_to_gas_drive(ctx_data["gas_url"], f"district_{row['external_id']}_att{idx+1}.pdf", b, now_be)
+                att_drive_urls.append(u)
+
+            remark_obj = {
+                "sender_doc_number": row.get("doc_number") or "",
+                "proposal_summary": row.get("ai_summary") or "",
+                "proposal_text": "เพื่อโปรดพิจารณาและมอบหมายผู้รับผิดชอบ",
+                "stamp_page": 1,
+                "receipt_pos": stamp_positions.get("receipt_pos"),
+                "proposal_pos": stamp_positions.get("proposal_pos"),
+                "suggested_teacher_id": row.get("suggested_teacher_id"),
+                "suggested_teacher_name": row.get("suggested_teacher_name"),
+                "source": "district_auto_sync",
+                "external_id": row.get("external_id"),
+            }
+
+            inc_rows = sb.insert(
+                "incoming_docs",
+                {
+                    "doc_number": str(next_seq),
+                    "from_agency": "สพป.พัทลุง เขต 2",
+                    "subject": row.get("subject") or "-",
+                    "doc_date": datetime.now().strftime("%Y-%m-%d"),
+                    "urgency": "ปกติ",
+                    "suggested_assignee_id": row.get("suggested_teacher_id"),
+                    "remark": json.dumps(remark_obj, ensure_ascii=False),
+                    "file_url": main_drive_url,
+                    "attachment_urls": att_drive_urls,
+                    "status": "waiting_proposal",
+                    "doc_year": now_be,
+                    "doc_sequence": next_seq,
+                },
+            )
+            inc_id = inc_rows[0]["id"] if inc_rows else None
+
+            archived = False
+            archive_warn = ""
+            try:
+                archived = click_archive_on_district_web(page, row["external_id"])
+            except Exception as arch_err:
+                log.warning("กดจัดเก็บบนเว็บเขตไม่สำเร็จ (Timeout/ช้า): %s", arch_err)
+                archive_warn = "⚠️ เว็บเขตตอบสนองช้า ยังไม่ได้กดจัดเก็บบนเว็บเขตให้อัตโนมัติ"
+
+            sb.update(
+                "district_doc_queue",
+                f"id=eq.{row['id']}",
+                {"status": "accepted", "incoming_doc_id": inc_id, "updated_at": datetime.now(timezone.utc).isoformat()},
+            )
+            arch_txt = archive_warn or ("และกดจัดเก็บบนเว็บเขตเรียบร้อยแล้ว" if archived else "(ไม่พบปุ่มจัดเก็บบนเว็บเขต อาจจัดเก็บไปแล้ว)")
+            propose_kb = {
+                "inline_keyboard": [
+                    [
+                        {"text": "📨 เสนอ ผอ. ทันที", "callback_data": f"action=dist_propose&id={row['id']}"},
+                        {"text": "✏️ แก้ไขสรุปย่อ", "callback_data": f"action=dist_edit_sum&id={row['id']}"},
+                    ]
+                ]
+            }
+            send_telegram_message(
+                bot_token,
+                cid,
+                f"✅ <b>ลงรับหนังสือเรียบร้อย!</b>\n🔢 เลขที่รับ: <b>{next_seq}/{now_be}</b>\n📌 เรื่อง: {row['subject']}\n📎 ไฟล์แนบ: {len(att_drive_urls)} ไฟล์\n🗂️ {arch_txt}\n\nต้องการส่งเสนอ ผอ. เกษียณสั่งการต่อเลยไหมคะ?",
+                propose_kb,
+            )
+        except Exception as e:
+            log.error("ลงรับหนังสือล้มเหลว (%s): %s", row["id"], e)
+            sb.update("district_doc_queue", f"id=eq.{row['id']}", {"status": "error", "error_message": str(e)})
+            send_telegram_message(bot_token, cid, f"❌ ลงรับหนังสือไม่สำเร็จ: {e}")
+
+    # 4. propose_requested (ประทับตราเสนอ ผอ. + ส่งแจ้ง ผอ. เกษียณสั่งการทาง Telegram)
+    propose_reqs = sb.select("district_doc_queue", "select=*&status=eq.propose_requested")
+    for row in propose_reqs:
+        cid = row.get("requested_by_chat_id")
+        try:
+            inc_id = row.get("incoming_doc_id")
+            if not inc_id:
+                raise RuntimeError("ไม่พบรหัสหนังสือรับ (incoming_doc_id)")
+            inc_list = sb.select("incoming_docs", f"select=*&id=eq.{inc_id}&limit=1")
+            if not inc_list:
+                raise RuntimeError("ไม่พบข้อมูลหนังสือใน incoming_docs")
+            inc = inc_list[0]
+
+            now_be = inc.get("doc_year") or (datetime.now().year + 543)
+            now_date = inc.get("doc_date") or datetime.now().strftime("%Y-%m-%d")
+            now_time = datetime.now().strftime("%H:%M")
+
+            proposer = ctx_data["profiles_by_chat"].get(str(cid or ""), {})
+            proposer_name = proposer.get("display_name") or "นายไพโรจน์ มากแก้ว"
+            proposer_sig_url = proposer.get("signature_url") or ""
+
+            raw_pdf = download_via_browser(context, row["main_pdf_url"])
+            cleaned_pdf_for_detect = strip_trailing_blank_pages(raw_pdf)
+            cover_end_page = get_cover_end_page(row["external_id"], cleaned_pdf_for_detect)
+
+            stamped_pdf, stamp_positions = stamp_pdf_bytes(
+                cleaned_pdf_for_detect,
+                {
+                    "docNumber": str(inc.get("doc_number") or "1"),
+                    "date": now_date,
+                    "time": now_time,
+                    "urgency": inc.get("urgency") or "ปกติ",
+                    "summary": row.get("ai_summary") or inc.get("subject") or "โปรดดูรายละเอียดตามหนังสือ",
+                    "proposal": "เพื่อโปรดพิจารณาและมอบหมายผู้รับผิดชอบ",
+                    "signer": proposer_name,
+                    "signatureUrl": proposer_sig_url,
+                    "includeProposal": True,
+                    "proposalPage": cover_end_page,
+                },
+            )
+            proposed_url = upload_to_gas_drive(
+                ctx_data["gas_url"],
+                f"district_{row['external_id']}_proposed.pdf",
+                stamped_pdf,
+                int(now_be),
+            )
+
+            remark_obj: Dict[str, Any] = {}
+            try:
+                if inc.get("remark"):
+                    remark_obj = json.loads(inc["remark"]) if isinstance(inc["remark"], str) else inc["remark"]
+            except Exception:
+                remark_obj = {}
+
+            prop_page = stamp_positions.get("proposalPage", 1)
+            remark_obj.update(
+                {
+                    "stamp_page": prop_page,
+                    "director_stamp_page": prop_page,
+                    "receipt_pos": stamp_positions.get("receipt_pos"),
+                    "proposal_pos": stamp_positions.get("proposal_pos"),
+                    "director_pos": stamp_positions.get("director_pos"),
+                }
+            )
+
+            sb.update(
+                "incoming_docs",
+                f"id=eq.{inc_id}",
+                {
+                    "file_url": proposed_url,
+                    "status": "pending",
+                    "remark": json.dumps(remark_obj, ensure_ascii=False),
+                },
+            )
+            sb.update(
+                "district_doc_queue",
+                f"id=eq.{row['id']}",
+                {"status": "proposed", "updated_at": datetime.now(timezone.utc).isoformat()},
+            )
+
+            # ส่งการ์ดแจ้งเตือน ผอ. เกษียณสั่งการทาง Telegram
+            dir_buttons = []
+            if row.get("suggested_teacher_id") and row.get("suggested_teacher_name"):
+                dir_buttons.append(
+                    [{"text": f"✅ มอบหมาย {row['suggested_teacher_name']} ทันที", "callback_data": f"action=sm_asg&id={inc_id}"}]
+                )
+            dir_buttons.append([{"text": "✍️ เกษียณสั่งการ / มอบหมาย", "callback_data": f"action=start_assign&id={inc_id}"}])
+
+            att_urls = inc.get("attachment_urls") or []
+            att_lines = "".join(f"\n   🔹 <a href=\"{u}\">ไฟล์แนบที่ {i+1}</a>" for i, u in enumerate(att_urls))
+            dir_msg = (
+                f"🟢 <b>[ปกติ] เสนอหนังสือรอเกษียณ</b>\n"
+                f"🔢 <b>เลขที่รับ:</b> {inc.get('doc_number')}/{now_be}\n"
+                f"🏢 <b>จาก:</b> {inc.get('from_agency')}\n"
+                f"📌 <b>เรื่อง:</b> {inc.get('subject')}\n"
+                f"📝 <b>สรุป:</b> {row.get('ai_summary') or '-'}\n"
+                f"📄 <a href=\"{proposed_url}\">เปิดดูหนังสือ (ประทับตราเสนอแล้ว)</a>"
+                f"{att_lines}"
+            )
+            for d_cid in ctx_data["proposal_targets"]:
+                send_telegram_message(bot_token, d_cid, dir_msg, {"inline_keyboard": dir_buttons})
+
+            send_telegram_message(
+                bot_token,
+                cid,
+                f"📨 <b>เสนอ ผอ. เรียบร้อยแล้วค่ะ!</b>\nประทับตราเสนอที่หน้า {prop_page} (มุมซ้ายล่าง) และส่งแจ้งเตือน ผอ. เกษียณสั่งการใน Telegram แล้ว",
+            )
+        except Exception as e:
+            log.error("เสนอ ผอ. ล้มเหลว (%s): %s", row["id"], e)
+            sb.update("district_doc_queue", f"id=eq.{row['id']}", {"status": "error", "error_message": str(e)})
+            send_telegram_message(bot_token, cid, f"❌ เสนอ ผอ. ไม่สำเร็จ: {e}")
+
+    # 5. ignore_requested
+    ignore_reqs = sb.select("district_doc_queue", "select=*&status=eq.ignore_requested")
+    for row in ignore_reqs:
+        cid = row.get("requested_by_chat_id")
+        try:
+            archived = click_archive_on_district_web(page, row["external_id"])
+            sb.update(
+                "district_doc_queue",
+                f"id=eq.{row['id']}",
+                {"status": "ignored", "updated_at": datetime.now(timezone.utc).isoformat()},
+            )
+            arch_txt = "และกดจัดเก็บบนเว็บเขตเรียบร้อยแล้ว" if archived else "(ไม่พบปุ่มจัดเก็บบนเว็บเขต)"
+            send_telegram_message(bot_token, cid, f"⏭️ <b>ข้ามเรื่องนี้แล้ว:</b> {row['subject']}\n🗂️ {arch_txt}")
+        except Exception as e:
+            log.error("ข้าม/จัดเก็บล้มเหลว (%s): %s", row["id"], e)
+            sb.update("district_doc_queue", f"id=eq.{row['id']}", {"status": "error", "error_message": str(e)})
+            send_telegram_message(bot_token, cid, f"❌ กดจัดเก็บไม่สำเร็จ: {e}")
+
+
+# ─── Entrypoint ─────────────────────────────────────────────────────────
+def main():
+    global CDP_PORT, CDP_URL, USER_DATA_DIR, META_CACHE_PATH
+    parser = argparse.ArgumentParser(description="District Watcher (Multi-School)")
+    parser.add_argument("--once", action="store_true", help="เช็ก 1 รอบแล้วจบ")
+    parser.add_argument("--port", type=int, default=9223, help="Chrome CDP Port (default: 9223)")
+    parser.add_argument("--profile-dir", type=str, default=USER_DATA_DIR, help="Chrome user-data-dir path")
+    parser.add_argument("--env-file", type=str, default="", help="Path to school .env file")
+    parser.add_argument("--school-name", type=str, default="บ้านควนโคกยา", help="School label for logs")
+    args = parser.parse_args()
+
+    CDP_PORT = args.port
+    CDP_URL = f"http://127.0.0.1:{CDP_PORT}"
+    USER_DATA_DIR = args.profile_dir
+    if CDP_PORT != 9223:
+        META_CACHE_PATH = PROJECT_ROOT / "scripts" / f"district_meta_cache_{CDP_PORT}.json"
+
+    cfg = load_supabase_config(args.env_file or None)
+    if not cfg["url"] or not cfg["key"]:
+        log.error("[%s] ไม่พบ SUPABASE_URL หรือ Key ใน .env*", args.school_name)
+        sys.exit(1)
+
+    sb = SupabaseRest(cfg["url"], cfg["key"], cfg.get("gas_url", ""))
+    last_auto_sync = 0.0
+    AUTO_SYNC_INTERVAL_SEC = 900  # 15 นาที
+
+    with sync_playwright() as p:
+        _, context, page = get_active_page(p)
+        if args.once:
+            process_pending_actions(sb, context, page)
+            sync_district_docs(sb, context, page, force_notify=False)
+            return
+
+        log.info("เริ่มทำงาน District Watcher (เช็กคิวทุก 5 วิ / เช็กเว็บเขตทุก 15 นาที)...")
+        while True:
+            try:
+                process_pending_actions(sb, context, page)
+                now = time.time()
+                if now - last_auto_sync >= AUTO_SYNC_INTERVAL_SEC:
+                    sync_district_docs(sb, context, page, force_notify=False)
+                    last_auto_sync = now
+            except Exception as e:
+                log.error("Loop warning: %s", e)
+                try:
+                    _, context, page = get_active_page(p)
+                except Exception:
+                    pass
+            time.sleep(5)
+
+
+if __name__ == "__main__":
+    main()
