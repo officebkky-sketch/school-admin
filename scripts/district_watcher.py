@@ -176,7 +176,14 @@ def get_active_page(p):
     ensure_chrome_running()
     browser = p.chromium.connect_over_cdp(CDP_URL)
     context = browser.contexts[0]
-    page = context.pages[0] if context.pages else context.new_page()
+    office_pages = [pg for pg in context.pages if not pg.is_closed() and "office.phatthalung2.go.th" in (pg.url or "")]
+    page = office_pages[0] if office_pages else (context.pages[0] if context.pages else context.new_page())
+    # ปิดแท็บส่วนเกินหากสะสมเกิน 3 แท็บในการรัน 24 ชม.
+    for extra_pg in [pg for pg in context.pages if pg != page and not pg.is_closed()][2:]:
+        try:
+            extra_pg.close()
+        except Exception:
+            pass
     return browser, context, page
 
 
@@ -204,14 +211,32 @@ def send_telegram_message(bot_token: str, chat_id: str, text: str, reply_markup:
         log.warning("Telegram sendMessage error: %s", e)
 
 
-def send_telegram_document(bot_token: str, chat_id: str, filename: str, content_bytes: bytes, caption: str = "") -> None:
+def send_telegram_document(bot_token: str, chat_id: str, filename: str, content_bytes: bytes, caption: str = "", mime_type: str = "application/pdf") -> None:
     if not bot_token or not chat_id:
         return
-    files = {"document": (filename, content_bytes, "application/pdf")}
+    if len(content_bytes) > 45 * 1024 * 1024:
+        send_telegram_message(bot_token, chat_id, f"⚠️ ไฟล์ <b>{html.escape(filename)}</b> มีขนาดใหญ่เกินขีดจำกัดของ Telegram กรุณาเปิดอ่านจากระบบเว็บครับ")
+        return
+    files = {"document": (filename, content_bytes, mime_type)}
     data = {"chat_id": chat_id, "caption": caption[:1000]}
     r = requests.post(f"https://api.telegram.org/bot{bot_token}/sendDocument", data=data, files=files, timeout=30)
     if not r.ok:
         log.warning("Telegram sendDocument error: %s", r.text[:200])
+
+
+def guess_ext_and_mime(url: str) -> tuple[str, str]:
+    clean = url.split("?")[0].lower()
+    if clean.endswith(".docx"):
+        return "docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    if clean.endswith(".doc"):
+        return "doc", "application/msword"
+    if clean.endswith(".xlsx"):
+        return "xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    if clean.endswith(".jpg") or clean.endswith(".jpeg"):
+        return "jpg", "image/jpeg"
+    if clean.endswith(".png"):
+        return "png", "image/png"
+    return "pdf", "application/pdf"
 
 
 # ─── Gemini AI Summary (Flash-First) ────────────────────────────────────
@@ -232,15 +257,15 @@ def detect_cover_end_page_from_pdf(pdf_bytes: bytes) -> Optional[int]:
     try:
         import fitz
 
-        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-        if len(doc) <= 1:
-            return 1
-        end_markers = ("ขอแสดงความนับถือ", "จึงเรียนมาเพื่อ", "ปฏิบัติราชการแทน", "ผู้อำนวยการสำนักงานเขต")
-        max_scan = min(len(doc), 4)
-        for idx in range(max_scan):
-            txt = (doc[idx].get_text("text") or "").strip()
-            if any(m in txt for m in end_markers):
-                return idx + 1
+        with fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
+            if len(doc) <= 1:
+                return 1
+            end_markers = ("ขอแสดงความนับถือ", "จึงเรียนมาเพื่อ", "ปฏิบัติราชการแทน", "ผู้อำนวยการสำนักงานเขต")
+            max_scan = min(len(doc), 4)
+            for idx in range(max_scan):
+                txt = (doc[idx].get_text("text") or "").strip()
+                if any(m in txt for m in end_markers):
+                    return idx + 1
     except Exception:
         pass
     return None
@@ -268,12 +293,12 @@ def extract_first_n_pages_pdf(pdf_bytes: bytes, max_pages: int = 2) -> bytes:
     """ตัดเฉพาะ N หน้าแรกของ PDF เพื่อส่ง Gemini แบบประหยัดโทเคนสูงสุด"""
     try:
         import fitz
-        src = fitz.open(stream=pdf_bytes, filetype="pdf")
-        if len(src) <= max_pages:
-            return pdf_bytes
-        dst = fitz.open()
-        dst.insert_pdf(src, from_page=0, to_page=max_pages - 1)
-        return dst.tobytes(garbage=3, deflate=True)
+        with fitz.open(stream=pdf_bytes, filetype="pdf") as src:
+            if len(src) <= max_pages:
+                return pdf_bytes
+            with fitz.open() as dst:
+                dst.insert_pdf(src, from_page=0, to_page=max_pages - 1)
+                return dst.tobytes(garbage=3, deflate=True)
     except Exception:
         return pdf_bytes
 
@@ -573,31 +598,31 @@ def strip_trailing_blank_pages(pdf_bytes: bytes) -> bytes:
     try:
         import fitz
 
-        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-        removed = 0
-        while len(doc) > 1:
-            last_idx = len(doc) - 1
-            page = doc[last_idx]
-            text = (page.get_text("text") or "").strip()
-            if len(text) > 15:
-                break
-
-            # ตรวจระดับพิกเซล (ลดสเกล 0.3 เพื่อความเร็ว)
-            pix = page.get_pixmap(matrix=fitz.Matrix(0.3, 0.3), colorspace=fitz.csGRAY, alpha=False)
-            samples = pix.samples
-            total = len(samples)
-            if total > 0:
-                dark_pixels = sum(1 for b in samples if b < 235)
-                ink_ratio = dark_pixels / total
-                if ink_ratio >= 0.002:
+        with fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
+            removed = 0
+            while len(doc) > 1:
+                last_idx = len(doc) - 1
+                page = doc[last_idx]
+                text = (page.get_text("text") or "").strip()
+                if len(text) > 15:
                     break
 
-            doc.delete_page(last_idx)
-            removed += 1
+                # ตรวจระดับพิกเซล (ลดสเกล 0.3 เพื่อความเร็ว)
+                pix = page.get_pixmap(matrix=fitz.Matrix(0.3, 0.3), colorspace=fitz.csGRAY, alpha=False)
+                samples = pix.samples
+                total = len(samples)
+                if total > 0:
+                    dark_pixels = sum(1 for b in samples if b < 235)
+                    ink_ratio = dark_pixels / total
+                    if ink_ratio >= 0.002:
+                        break
 
-        if removed > 0:
-            log.info("ตรวจพบและตัดหน้าเปล่าท้าย PDF ออก %d หน้า (เหลือ %d หน้า)", removed, len(doc))
-            return doc.tobytes(garbage=3, deflate=True)
+                doc.delete_page(last_idx)
+                removed += 1
+
+            if removed > 0:
+                log.info("ตรวจพบและตัดหน้าเปล่าท้าย PDF ออก %d หน้า (เหลือ %d หน้า)", removed, len(doc))
+                return doc.tobytes(garbage=3, deflate=True)
     except Exception as e:
         log.warning("ข้ามการตรวจหน้าเปล่า PDF: %s", e)
     return pdf_bytes
@@ -626,14 +651,14 @@ def stamp_pdf_bytes(pdf_bytes: bytes, meta: Dict[str, Any]) -> tuple[bytes, Dict
         return out_pdf.read_bytes(), info
 
 
-def upload_to_gas_drive(gas_url: str, filename: str, pdf_bytes: bytes, year_be: int) -> str:
+def upload_to_gas_drive(gas_url: str, filename: str, file_bytes: bytes, year_be: int, mime_type: str = "application/pdf") -> str:
     if not gas_url:
         raise RuntimeError("ไม่พบ gas_url ในตาราง settings")
     payload = {
         "folder": "incoming",
         "filename": filename,
-        "mimeType": "application/pdf",
-        "base64": base64.b64encode(pdf_bytes).decode("ascii"),
+        "mimeType": mime_type,
+        "base64": base64.b64encode(file_bytes).decode("ascii"),
         "year": year_be,
         "doc_date": datetime.now().strftime("%Y-%m-%d"),
     }
@@ -833,11 +858,13 @@ def process_pending_actions(sb: SupabaseRest, context, page) -> None:
         cid = row.get("requested_by_chat_id")
         try:
             if row.get("main_pdf_url"):
+                ext, mime = guess_ext_and_mime(row["main_pdf_url"])
                 b = download_via_browser(context, row["main_pdf_url"])
-                send_telegram_document(bot_token, cid, f"{row['external_id']}_main.pdf", b, f"📄 หนังสือนำ: {row['doc_number']}")
+                send_telegram_document(bot_token, cid, f"{row['external_id']}_main.{ext}", b, f"📄 หนังสือนำ: {row['doc_number']}", mime)
             for idx, att in enumerate(row.get("attachment_urls") or []):
+                ext, mime = guess_ext_and_mime(att["url"])
                 b = download_via_browser(context, att["url"])
-                send_telegram_document(bot_token, cid, f"{row['external_id']}_att{idx+1}.pdf", b, f"📎 {att.get('name', 'ไฟล์แนบ')}")
+                send_telegram_document(bot_token, cid, f"{row['external_id']}_att{idx+1}.{ext}", b, f"📎 {att.get('name', 'ไฟล์แนบ')}", mime)
             sb.update("district_doc_queue", f"id=eq.{row['id']}", {"status": "pending_review", "updated_at": datetime.now(timezone.utc).isoformat()})
         except Exception as e:
             log.error("ส่งไฟล์ล้มเหลว (%s): %s", row["id"], e)
@@ -882,8 +909,9 @@ def process_pending_actions(sb: SupabaseRest, context, page) -> None:
 
             att_drive_urls: List[str] = []
             for idx, att in enumerate(row.get("attachment_urls") or []):
+                ext, mime = guess_ext_and_mime(att["url"])
                 b = download_via_browser(context, att["url"])
-                u = upload_to_gas_drive(ctx_data["gas_url"], f"district_{row['external_id']}_att{idx+1}.pdf", b, now_be)
+                u = upload_to_gas_drive(ctx_data["gas_url"], f"district_{row['external_id']}_att{idx+1}.{ext}", b, now_be, mime)
                 att_drive_urls.append(u)
 
             remark_obj = {
