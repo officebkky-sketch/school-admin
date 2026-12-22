@@ -64,14 +64,14 @@ async function callGemini(
     return { text: '', errorReason: 'ยังไม่ได้ตั้งค่า Gemini API Key ในระบบ' };
   }
 
-  // รองรับโมเดลทางการของ Google Gemini ตามลำดับความเร็วและเวอร์ชันที่ Active จริง
+  // รองรับโมเดลทางการของ Google Gemini ตามลำดับความเร็วและเสถียรภาพจริง
   const models = [
-    "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
+    "gemini-flash-lite-latest",
+    "gemini-3.1-flash-lite-preview",
+    "gemini-3.5-flash-lite",
     "gemini-3.5-flash",
-    "gemini-3.6-flash",
-    "gemini-3.7-flash",
-    "gemini-3.8-flash"
+    "gemini-3.6-flash"
   ];
 
   let lastErrorReason = '';
@@ -81,7 +81,7 @@ async function callGemini(
     for (const model of models) {
       if (switchKeyNow) break;
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 25000);
+      const timeoutId = setTimeout(() => controller.abort(), 15000);
       try {
         const parts: any[] = [];
         if (inlineImageData) {

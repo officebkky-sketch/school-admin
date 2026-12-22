@@ -89,8 +89,8 @@ export class ProcurementOcrService {
 }
 ตอบเฉพาะ JSON เท่านั้น ไม่ต้องมีคำอธิบายเพิ่มเติม`;
 
-      // ยิงตรงไปที่ Gemini Vision API (ใช้ gemini-3.5-flash-lite แทน 2.5-flash ที่ถูกปลดระวาง)
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${apiKey.split(',')[0].trim()}`;
+      // ยิงตรงไปที่ Gemini Vision API (ใช้ gemini-3.1-flash-lite เร็วและเสถียรที่สุด)
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent?key=${apiKey.split(',')[0].trim()}`;
       const payload = {
         contents: [
           {

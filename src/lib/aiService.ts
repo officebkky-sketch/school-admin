@@ -322,12 +322,12 @@ function toBase64(buffer: ArrayBuffer): string {
 }
 
 const FLASH_FIRST_MODELS = [
-  'gemini-3.5-flash-lite',
   'gemini-3.1-flash-lite',
+  'gemini-flash-lite-latest',
+  'gemini-3.1-flash-lite-preview',
+  'gemini-3.5-flash-lite',
   'gemini-3.5-flash',
-  'gemini-3.6-flash',
-  'gemini-3.7-flash',
-  'gemini-3.8-flash'
+  'gemini-3.6-flash'
 ];
 
 let availableModelsCache: { keyPrefix: string; timestamp: number; models: string[] } | null = null;
@@ -514,7 +514,7 @@ export async function summarizeDocument(pdfBuffer: ArrayBuffer, apiKey?: string)
         for (const modelName of modelsToTry) {
           if (switchKeyNow) break;
           const controller = new AbortController();
-          const timeoutId = setTimeout(() => controller.abort(), 25000);
+          const timeoutId = setTimeout(() => controller.abort(), 15000);
           try {
             const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${currentKey}`;
             const generationConfig: any = {
@@ -579,8 +579,8 @@ export async function summarizeDocument(pdfBuffer: ArrayBuffer, apiKey?: string)
             }
           } catch (err: any) {
             if (err?.name === 'AbortError') {
-              console.warn(`[summarizeDocument] ${modelName} timeout (25s)`);
-              lastErrorReason = 'การสแกนใช้เวลานานเกินกำหนด (Timeout 25 วินาที)';
+              console.warn(`[summarizeDocument] ${modelName} timeout (15s)`);
+              lastErrorReason = 'การสแกนใช้เวลานานเกินกำหนด (Timeout 15 วินาที)';
             } else {
               console.warn(`[summarizeDocument] ${modelName} network error:`, err);
               lastErrorReason = 'ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์ Gemini API ได้';
