@@ -1902,20 +1902,16 @@ export default async function handler(req: any, res: any) {
       if (!isNaN(parsed)) primaryGroupId = parsed;
     }
 
-    const rawApiKey = settings?.ai_cowork_api_key || 
-                      settings?.gemini_api_key || 
-                      (typeof process !== 'undefined' && process.env?.GEMINI_API_KEY) || 
-                      (typeof process !== 'undefined' && process.env?.VITE_GEMINI_API_KEY) || 
-                      '';
-    let apiKey = '';
-    if (rawApiKey) {
-      if (rawApiKey.includes(',')) {
-        const keys = rawApiKey.split(',').map((k: string) => k.trim()).filter(Boolean);
-        apiKey = keys[Math.floor(Math.random() * keys.length)] || '';
-      } else {
-        apiKey = rawApiKey.trim();
-      }
-    }
+    const combinedApiKeys = [
+      settings?.gemini_api_key || '',
+      settings?.ai_cowork_api_key || '',
+      (typeof process !== 'undefined' && process.env?.GEMINI_API_KEY) || '',
+      (typeof process !== 'undefined' && process.env?.VITE_GEMINI_API_KEY) || ''
+    ]
+      .flatMap(k => k.split(/[\n,;\s]+/))
+      .map(k => k.trim())
+      .filter(Boolean);
+    const apiKey = Array.from(new Set(combinedApiKeys)).join(',');
 
     // --- 3. แกะ payload ที่ Telegram ส่งมา ---
     const update = req.body;
@@ -4498,12 +4494,8 @@ export default async function handler(req: any, res: any) {
               ]
             };
 
-            // ดึง Telegram ส่วนตัวของ ผอ. / Admin
-            const { data: directorProfiles } = await supabase
-              .from('profiles')
-              .select('telegram_chat_id')
-              .or('role.eq.director,role.eq.admin')
-              .not('telegram_chat_id', 'is', null);
+            // ดึง Telegram ส่วนตัวของ ผอ. / ผู้รักษาการฯ ตามมาตรฐานระบบ
+            const directorProfiles = await fetchExecutiveRecipientProfiles(supabase, settings);
 
             let sentProposalCount = 0;
             if (directorProfiles && directorProfiles.length > 0) {
@@ -4530,16 +4522,21 @@ export default async function handler(req: any, res: any) {
 
             noticeMsg += `\n\n📨 <i>ระบบได้ทำการส่งหนังสือเสนอ ผอ. เพื่อเกษียณสั่งการเรียบร้อยแล้วค่ะ (${sentProposalCount} ช่องทาง)</i>`;
 
-            // ทริกเกอร์ให้ชบาสแกน OCR อ่านเอกสาร สรุปเรื่อง และแนะผู้รับงานในพื้นหลังทันที
+            // ทริกเกอร์ให้ชบาสแกน OCR อ่านเอกสาร สรุปเรื่อง และแนะผู้รับงานในพื้นหลังทันที (รอส่ง request ให้ถึง serverless ด้วย await/waitUntil)
             const hostHeader = req.headers?.['x-forwarded-host'] || req.headers?.host || '';
             const protoHeader = req.headers?.['x-forwarded-proto'] || 'https';
             const ocrEndpoint = hostHeader ? `${protoHeader}://${hostHeader}/api/ocr-process` : '';
             if (ocrEndpoint) {
-              fetch(ocrEndpoint, {
+              const ocrTriggerPromise = fetchWithTimeout(ocrEndpoint, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ docId: matchedId, fileUrl: uploadedUrl })
-              }).catch(ocrErr => console.warn('[TELEGRAM WEBHOOK] Background OCR trigger warning:', ocrErr));
+              }, 5000).catch(ocrErr => console.warn('[TELEGRAM WEBHOOK] Background OCR trigger warning:', ocrErr));
+              try {
+                waitUntil(ocrTriggerPromise);
+              } catch {
+                await ocrTriggerPromise;
+              }
             }
           }
         }

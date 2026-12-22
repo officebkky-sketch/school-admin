@@ -325,11 +325,11 @@ function formatFallbackResponse(context: string, userMsg: string): string {
 async function handleFastAI(replyToken: string, message: string, _profile: any) {
   try {
     const { data: sets } = await supabaseAdmin.from('settings').select('school_name, gemini_api_key, ai_cowork_api_key, current_academic_year, custom_sop').limit(1).maybeSingle();
-    let apiKey = sets?.ai_cowork_api_key || sets?.gemini_api_key || '';
-    if (apiKey.includes(',')) {
-      const keys = apiKey.split(',').map((k: string) => k.trim()).filter(Boolean);
-      apiKey = keys[Math.floor(Math.random() * keys.length)] || '';
-    }
+    const combinedLineKeys = [sets?.gemini_api_key || '', sets?.ai_cowork_api_key || '']
+      .flatMap((k: string) => k.split(/[\n,;\s]+/))
+      .map((k: string) => k.trim())
+      .filter(Boolean);
+    const apiKey = Array.from(new Set(combinedLineKeys)).join(',');
     const openaiApiKey = process.env.OPENAI_API_KEY;
     const currentYear = sets?.current_academic_year || '2569';
     const schoolName = sets?.school_name || 'โรงเรียน';
@@ -445,35 +445,40 @@ ${sets?.custom_sop ? `\n[แนวปฏิบัติและข้อกำ�
   } catch (err) { console.error("[LINE WEBHOOK ERROR]", err); }
 }
 
-async function callGemini(system: string, user: string, apiKey: string): Promise<string> {
+async function callGemini(system: string, user: string, apiKeyInput: string): Promise<string> {
+  const keys = Array.from(new Set(
+    (apiKeyInput || '').split(/[\n,;\s]+/).map(k => k.trim()).filter(Boolean)
+  ));
   const models = ["gemini-3.1-flash-lite", "gemini-flash-lite-latest", "gemini-3.5-flash-lite"];
-  for (const model of models) {
-    try {
-      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          system_instruction: { parts: [{ text: system }] },
-          contents: [{ role: 'user', parts: [{ text: user }] }],
-          generationConfig: {
-            temperature: 0.1,
-            maxOutputTokens: 2048
+  for (const apiKey of keys) {
+    for (const model of models) {
+      try {
+        const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            system_instruction: { parts: [{ text: system }] },
+            contents: [{ role: 'user', parts: [{ text: user }] }],
+            generationConfig: {
+              temperature: 0.1,
+              maxOutputTokens: 2048
+            }
+          })
+        });
+        if (res.ok) {
+          const data = await res.json() as any;
+          const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
+          if (text) {
+            console.log(`[LINE WEBHOOK] Gemini model ${model} success!`);
+            return text;
           }
-        })
-      });
-      if (res.ok) {
-        const data = await res.json() as any;
-        const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
-        if (text) {
-          console.log(`[LINE WEBHOOK] Gemini model ${model} success!`);
-          return text;
+        } else {
+          const errData = await res.json().catch(() => ({})) as any;
+          console.error(`[LINE WEBHOOK] Error with model ${model}:`, JSON.stringify(errData));
         }
-      } else {
-        const errData = await res.json() as any;
-        console.error(`[LINE WEBHOOK] Error with model ${model}:`, JSON.stringify(errData));
+      } catch (e) {
+        console.error(`[LINE WEBHOOK] Fetch error with model ${model}:`, e);
       }
-    } catch (e) {
-      console.error(`[LINE WEBHOOK] Fetch error with model ${model}:`, e);
     }
   }
   return "";

@@ -485,6 +485,16 @@ export default function IncomingDocs() {
 
       if (error) throw error;
 
+      // สั่งชบาสแกน OCR อ่านเอกสารและบันทึกลงฐานความรู้ RAG ในพื้นหลัง
+      if (selectedDocToAttach.id && file_url) {
+        const vercelUrl = getVercelBaseUrl();
+        fetch(`${vercelUrl}/api/ocr-process`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ docId: selectedDocToAttach.id, fileUrl: file_url, silent: false })
+        }).catch(err => console.warn('[ATTACH OCR TRIGGER WARNING]', err));
+      }
+
       alert('แนบไฟล์เอกสารย้อนหลังเรียบร้อยแล้ว');
       setIsAttachModalOpen(false);
       setSelectedDocToAttach(null);

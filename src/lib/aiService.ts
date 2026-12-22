@@ -810,12 +810,11 @@ export async function processDocumentToKnowledge(
   // Fallback: หากไม่พบข้อความ (อาจเป็นไฟล์สแกน) ให้ใช้ Gemini OCR แบบทีละหน้า
   if (chunks.length === 0) {
     try {
-      // 1. ค้นหาโมเดล Vision ที่รองรับจริง (อัปเดตให้รองรับรุ่นใหม่)
-      let visionModel = "gemini-3.5-flash"; 
+      // 1. ค้นหาโมเดล Vision ที่รองรับจริงและเร็วที่สุด
+      let visionModel = "gemini-3.1-flash-lite"; 
       try {
         const models = await getAvailableModels(apiKey);
-        const found = models.find(name => name.includes('3.5-flash') || name.includes('2.5-flash') || name.includes('2.0-flash'));
-        if (found) visionModel = found;
+        if (models.length > 0) visionModel = models[0];
       } catch (e) {
         console.warn("OCR: Failed to list models, using default...");
       }
@@ -1153,11 +1152,10 @@ export async function processPrivateDocumentToKnowledge(
   // Fallback OCR (หากไม่พบข้อความดึงออกมาเลย เช่น สแกน PDF)
   if (chunks.length === 0) {
     try {
-      let visionModel = "gemini-3.5-flash";
+      let visionModel = "gemini-3.1-flash-lite";
       try {
         const models = await getAvailableModels(apiKey);
-        const found = models.find(name => name.includes('3.5-flash') || name.includes('2.5-flash') || name.includes('2.0-flash'));
-        if (found) visionModel = found;
+        if (models.length > 0) visionModel = models[0];
       } catch (e) {
         console.warn("Private OCR: Failed to list models, using default...");
       }
