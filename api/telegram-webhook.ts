@@ -230,39 +230,47 @@ async function uploadTelegramFileToSupabase(botToken: string, fileId: string, cu
 }
 
 /** เรียกใช้งานโมเดล Gemini API สำหรับโต้ตอบบทสนทนา */
-async function callGemini(system: string, user: string, apiKey: string): Promise<string> {
-  const models = ["gemini-2.0-flash", "gemini-2.0-flash-lite", "gemini-1.5-flash", "gemini-flash-latest"];
-  for (const model of models) {
-    try {
-      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          systemInstruction: {
-            parts: [{ text: system }]
-          },
-          contents: [{
-            parts: [{ text: user }]
-          }],
-          generationConfig: {
-            temperature: 0.7,
-            maxOutputTokens: 2048
+async function callGemini(system: string, user: string, apiKeyInput: string): Promise<string> {
+  const keys = Array.from(new Set(
+    (apiKeyInput || '')
+      .split(/[\n,;\s]+/)
+      .map(k => k.trim())
+      .filter(Boolean)
+  ));
+  const models = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-3.1-flash-lite-preview"];
+  for (const apiKey of keys) {
+    for (const model of models) {
+      try {
+        const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            systemInstruction: {
+              parts: [{ text: system }]
+            },
+            contents: [{
+              parts: [{ text: user }]
+            }],
+            generationConfig: {
+              temperature: 0.7,
+              maxOutputTokens: 2048
+            }
+          })
+        });
+        if (res.ok) {
+          const data = await res.json() as any;
+          const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+          if (text) {
+            console.log(`[TELEGRAM WEBHOOK] Gemini model ${model} success!`);
+            return text;
           }
-        })
-      });
-      if (res.ok) {
-        const data = await res.json() as any;
-        const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-        if (text) {
-          console.log(`[TELEGRAM WEBHOOK] Gemini model ${model} success!`);
-          return text;
+        } else {
+          const errData = await res.json().catch(() => ({})) as any;
+          console.error(`[TELEGRAM WEBHOOK] Error with model ${model}:`, JSON.stringify(errData));
         }
-      } else {
-        const errData = await res.json() as any;
-        console.error(`[TELEGRAM WEBHOOK] Error with model ${model}:`, JSON.stringify(errData));
+      } catch (e) {
+        console.error(`[TELEGRAM WEBHOOK] Gemini error with model ${model}:`, e);
       }
-    } catch (e) {
-      console.error(`[TELEGRAM WEBHOOK] Gemini error with model ${model}:`, e);
     }
   }
   return "";
@@ -4515,6 +4523,18 @@ export default async function handler(req: any, res: any) {
             }
 
             noticeMsg += `\n\n📨 <i>ระบบได้ทำการส่งหนังสือเสนอ ผอ. เพื่อเกษียณสั่งการเรียบร้อยแล้วค่ะ (${sentProposalCount} ช่องทาง)</i>`;
+
+            // ทริกเกอร์ให้ชบาสแกน OCR อ่านเอกสาร สรุปเรื่อง และแนะผู้รับงานในพื้นหลังทันที
+            const hostHeader = req.headers?.['x-forwarded-host'] || req.headers?.host || '';
+            const protoHeader = req.headers?.['x-forwarded-proto'] || 'https';
+            const ocrEndpoint = hostHeader ? `${protoHeader}://${hostHeader}/api/ocr-process` : '';
+            if (ocrEndpoint) {
+              fetch(ocrEndpoint, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ docId: matchedId, fileUrl: uploadedUrl })
+              }).catch(ocrErr => console.warn('[TELEGRAM WEBHOOK] Background OCR trigger warning:', ocrErr));
+            }
           }
         }
 

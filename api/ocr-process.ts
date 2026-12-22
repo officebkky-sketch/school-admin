@@ -47,13 +47,23 @@ function getSupabase() {
   });
 }
 
-/** ฟังก์ชันเรียก Gemini API พร้อม Fallback โมเดลที่ถูกต้องและเร็วที่สุด */
+/** ฟังก์ชันเรียก Gemini API พร้อมหมุนเวียน Key และ Fallback โมเดลที่ Active จริง */
 async function callGemini(
   system: string, 
   user: string, 
-  apiKey: string, 
+  apiKeyInput: string, 
   inlineImageData?: { mimeType: string, data: string }
-): Promise<string> {
+): Promise<{ text: string; errorReason?: string }> {
+  const keys = Array.from(new Set(
+    (apiKeyInput || '')
+      .split(/[\n,;\s]+/)
+      .map(k => k.trim())
+      .filter(Boolean)
+  ));
+  if (keys.length === 0) {
+    return { text: '', errorReason: 'ยังไม่ได้ตั้งค่า Gemini API Key ในระบบ' };
+  }
+
   // รองรับโมเดลทางการของ Google Gemini ตามลำดับความเร็วและเวอร์ชันที่ Active จริง
   const models = [
     "gemini-2.5-flash",
@@ -62,55 +72,80 @@ async function callGemini(
     "gemini-3.1-flash-lite-preview",
     "gemini-3-flash-preview"
   ];
-  
-  for (const model of models) {
-    // กำหนด Timeout 20 วินาทีต่อคำขอ เพื่อรองรับ PDF สแกนขนาดใหญ่
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 20000);
-    try {
-      const parts: any[] = [];
-      if (inlineImageData) {
-        parts.push({
-          inlineData: {
-            mimeType: inlineImageData.mimeType,
-            data: inlineImageData.data
-          }
+
+  let lastErrorReason = '';
+
+  for (const apiKey of keys) {
+    let switchKeyNow = false;
+    for (const model of models) {
+      if (switchKeyNow) break;
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 25000);
+      try {
+        const parts: any[] = [];
+        if (inlineImageData) {
+          parts.push({
+            inlineData: {
+              mimeType: inlineImageData.mimeType,
+              data: inlineImageData.data
+            }
+          });
+        }
+        parts.push({ text: user });
+
+        const generationConfig: any = {
+          temperature: 0.1,
+          maxOutputTokens: 2500,
+          responseMimeType: "application/json"
+        };
+        if (model.startsWith('gemini-2.5')) {
+          generationConfig.thinkingConfig = { thinkingBudget: 0 };
+        }
+
+        const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: system }] },
+            contents: [{ parts }],
+            generationConfig
+          })
         });
-      }
-      parts.push({ text: user });
 
-      const generationConfig: any = {
-        temperature: 0.1,
-        maxOutputTokens: 2500,
-        responseMimeType: "application/json"
-      };
-      if (model.startsWith('gemini-2.5')) {
-        generationConfig.thinkingConfig = { thinkingBudget: 0 };
+        if (res.ok) {
+          const data = await res.json() as any;
+          const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+          if (text) return { text };
+          lastErrorReason = 'AI ไม่ได้ส่งข้อความตอบกลับ';
+        } else {
+          const errBody = await res.json().catch(() => ({})) as any;
+          const errMsg = errBody?.error?.message || `HTTP ${res.status}`;
+          console.warn(`[OCR PROCESS] Gemini ${model} failed (${res.status}):`, errMsg);
+          if (res.status === 400 || res.status === 403) {
+            lastErrorReason = `API Key ไม่ถูกต้องหรือถูกจำกัดสิทธิ์ (${res.status})`;
+            if (errMsg.toLowerCase().includes('api key')) switchKeyNow = true;
+          } else if (res.status === 429) {
+            lastErrorReason = 'โควตา Gemini API เต็มชั่วคราว (429)';
+          } else if (res.status === 404) {
+            lastErrorReason = `ไม่พบโมเดล ${model} (404)`;
+          } else {
+            lastErrorReason = `Gemini API error (${res.status})`;
+          }
+        }
+      } catch (e: any) {
+        if (e?.name === 'AbortError') {
+          lastErrorReason = 'การประมวลผล OCR ใช้เวลานานเกินกำหนด (Timeout 25s)';
+        } else {
+          lastErrorReason = 'ไม่สามารถเชื่อมต่อ Gemini API ได้';
+        }
+        console.warn(`[OCR PROCESS] Gemini error on model ${model}:`, e);
+      } finally {
+        clearTimeout(timeoutId);
       }
-
-      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: controller.signal,
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: system }] },
-          contents: [{ parts }],
-          generationConfig
-        })
-      });
-
-      if (res.ok) {
-        const data = await res.json() as any;
-        const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-        if (text) return text;
-      }
-    } catch (e) {
-      console.warn(`[OCR PROCESS] Gemini error on model ${model}:`, e);
-    } finally {
-      clearTimeout(timeoutId);
     }
   }
-  return "";
+  return { text: '', errorReason: lastErrorReason || 'AI ไม่สามารถอ่านเอกสารได้' };
 }
 
 /** ฟังก์ชันส่ง Telegram Message พร้อม fallback plain text เมื่อ entity parse error */
@@ -218,8 +253,16 @@ export default async function handler(req: any, res?: any): Promise<any> {
         .maybeSingle();
 
       if (!settings) return;
-      const rawApiKey = settings.ai_cowork_api_key || settings.gemini_api_key || process.env.GEMINI_API_KEY || process.env.VITE_GEMINI_API_KEY || '';
-      const apiKey = rawApiKey.split(',')[0].trim();
+      const combinedKeys = [
+        settings.gemini_api_key || '',
+        settings.ai_cowork_api_key || '',
+        process.env.GEMINI_API_KEY || '',
+        process.env.VITE_GEMINI_API_KEY || ''
+      ]
+        .flatMap(k => k.split(/[\n,;\s]+/))
+        .map(k => k.trim())
+        .filter(Boolean);
+      const apiKey = Array.from(new Set(combinedKeys)).join(',');
       botToken = settings.telegram_bot_token;
 
       // ดึงรายชื่อครูและประวัติการมอบหมายงาน 120 รายการล่าสุดคู่ขนานกัน (Historical Assignment Telemetry)
@@ -270,24 +313,28 @@ export default async function handler(req: any, res?: any): Promise<any> {
         return `- ครู ID: "${t.id}" | ชื่อ: ${name} (${pos}, ฝ่าย: ${dept}) [${workloadStr}${topicsStr}]`;
       }).join('\n');
 
-      // 2. ดาวน์โหลดไฟล์เอกสารเพื่อนำมาทำ OCR (พร้อม Timeout 7 วินาที)
+      // 2. ดาวน์โหลดไฟล์เอกสารเพื่อนำมาทำ OCR (พร้อม Timeout 20 วินาที และตรวจป้องกันหน้า HTML จาก Google Drive)
       let inlineImageData: { mimeType: string, data: string } | undefined = undefined;
       const directDownloadUrl = getDirectDownloadUrl(fileUrl);
       
       const fileController = new AbortController();
-      const fileTimeout = setTimeout(() => fileController.abort(), 7000);
+      const fileTimeout = setTimeout(() => fileController.abort(), 20000);
 
-      const fileRes = await fetch(directDownloadUrl, { signal: fileController.signal });
+      const fileRes = await fetch(directDownloadUrl, { signal: fileController.signal, redirect: 'follow' });
       clearTimeout(fileTimeout);
 
       if (!fileRes.ok) {
-        console.error('[OCR PROCESS] Failed to download document binary');
-        return;
+        throw new Error(`ไม่สามารถดาวน์โหลดไฟล์เอกสารได้ (HTTP ${fileRes.status})`);
+      }
+
+      const contentType = (fileRes.headers.get('content-type') || '').toLowerCase();
+      if (contentType.includes('text/html')) {
+        throw new Error('ลิงก์ไฟล์คืนค่าเป็นหน้าเว็บ HTML (Google Drive อาจติดหน้ายืนยัน/ยังไม่เปิดสิทธิ์ดาวน์โหลด)');
       }
 
       const arrayBuffer = await fileRes.arrayBuffer();
       const base64Data = Buffer.from(arrayBuffer).toString('base64');
-      const isPdf = fileUrl.toLowerCase().endsWith('.pdf') || (fileRes.headers.get('content-type') || '').includes('pdf');
+      const isPdf = fileUrl.toLowerCase().endsWith('.pdf') || contentType.includes('pdf');
       const mimeType = isPdf ? 'application/pdf' : 'image/jpeg';
       inlineImageData = { mimeType, data: base64Data };
 
@@ -323,14 +370,25 @@ ${customSop ? `\n[แนวปฏิบัติเฉพาะและภา�
 `;
 
       const userPrompt = "โปรดอ่านเอกสารฉบับนี้ แล้วสกัดข้อมูลสำคัญทั้งหมดตามโครงสร้าง JSON ที่กำหนดอย่างละเอียดถูกต้อง";
-      const aiResponseJson = await callGemini(systemPrompt, userPrompt, apiKey, inlineImageData);
+      const aiResult = await callGemini(systemPrompt, userPrompt, apiKey, inlineImageData);
+      const aiResponseJson = aiResult.text;
+
+      if (!aiResponseJson) {
+        throw new Error(aiResult.errorReason || 'AI ไม่สามารถอ่านเอกสารได้');
+      }
 
       let parsedInfo: any = {};
       try {
-        const jsonMatch = aiResponseJson.match(/\{[\s\S]*\}/);
+        const cleaned = aiResponseJson.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
+        const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
         if (jsonMatch) parsedInfo = JSON.parse(jsonMatch[0]);
       } catch (e) {
         console.error('[OCR PROCESS] JSON parse error:', e);
+        throw new Error('AI ตอบกลับไม่เป็นรูปแบบ JSON ที่สมบูรณ์');
+      }
+
+      if (!parsedInfo.doc_number && !parsedInfo.subject && !parsedInfo.summary && !parsedInfo.extracted_text) {
+        throw new Error('AI อ่านเอกสารแล้วแต่ไม่พบข้อมูลสำคัญในเอกสาร');
       }
 
       const extractedText = parsedInfo.extracted_text || '';
