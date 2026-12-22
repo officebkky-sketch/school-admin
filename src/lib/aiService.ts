@@ -68,14 +68,7 @@ export async function callGeminiAPI(
 
   let modelsToTry = await getAvailableModels(keys[0]);
   if (modelsToTry.length === 0) {
-    modelsToTry = [
-      "gemini-3.5-flash",
-      "gemini-2.5-flash",
-      "gemini-2.0-flash",
-      "gemini-3.5-flash-lite",
-      "gemini-2.5-flash-lite",
-      "gemini-flash-lite-latest"
-    ];
+    modelsToTry = [...FLASH_FIRST_MODELS];
   }
 
   const apiVersions = ["v1beta"];
@@ -186,14 +179,7 @@ export async function extractProjectsFromKnowledge(apiKey: string, academicYear:
     // 2. ระบบหมุนเวียน Model และ API Version เพื่อความเสถียร
     let modelsToTry = await getAvailableModels(apiKey);
     if (modelsToTry.length === 0) {
-      modelsToTry = [
-        "gemini-3.5-flash",
-        "gemini-2.5-flash",
-        "gemini-2.0-flash",
-        "gemini-3.5-flash-lite",
-        "gemini-2.5-flash-lite",
-        "gemini-flash-lite-latest"
-      ];
+      modelsToTry = [...FLASH_FIRST_MODELS];
     }
     const apiVersions = ["v1beta"];
     const keys = getApiKeyList(apiKey);
@@ -337,12 +323,11 @@ function toBase64(buffer: ArrayBuffer): string {
 
 const FLASH_FIRST_MODELS = [
   'gemini-3.5-flash-lite',
-  'gemini-3.5-flash',
-  'gemini-3.7-flash',
-  'gemini-3.8-flash',
   'gemini-3.1-flash-lite',
-  'gemini-2.5-flash',
-  'gemini-2.0-flash'
+  'gemini-3.5-flash',
+  'gemini-3.6-flash',
+  'gemini-3.7-flash',
+  'gemini-3.8-flash'
 ];
 
 let availableModelsCache: { keyPrefix: string; timestamp: number; models: string[] } | null = null;
@@ -379,9 +364,12 @@ export async function getAvailableModels(apiKey: string): Promise<string[]> {
             // ต้องรองรับ generateContent สำหรับสร้างข้อความ
             if (!methods.includes('generateContent')) return false;
             // กรองโมเดลเฉพาะทาง เช่น tts, audio, image, vision, realtime, embedding ออกทั้งหมด
+            // และกรองโมเดลที่ถูกปลดระวาง (1.5 / 2.0 / 2.5 flash ที่คืน 404 สำหรับคีย์ใหม่) ออก
             if (name.includes('tts') || name.includes('audio') || name.includes('image') || 
                 name.includes('vision') || name.includes('realtime') || name.includes('embedding') ||
-                name.includes('custom') || name.includes('robotics')) {
+                name.includes('custom') || name.includes('robotics') ||
+                name.startsWith('gemini-1.5') || name.startsWith('gemini-2.0') ||
+                name === 'gemini-2.5-flash' || name === 'gemini-2.5-flash-lite') {
               return false;
             }
             return name.startsWith('gemini');
@@ -648,15 +636,10 @@ export async function generateAIDraft(prompt: string, apiKey?: string): Promise<
 
   let modelsToTry = await getAvailableModels(apiKey);
   if (modelsToTry.length === 0) {
-    modelsToTry = [
-      "gemini-2.0-flash",
-      "gemini-2.0-flash-lite",
-      "gemini-1.5-flash",
-      "gemini-1.5-pro"
-    ];
+    modelsToTry = [...FLASH_FIRST_MODELS];
   }
 
-  const apiVersions = ["v1beta", "v1"];
+  const apiVersions = ["v1beta"];
   const maxAttempts = 3;
   let lastError: any = null;
 
@@ -1078,7 +1061,7 @@ export async function extractTextFromImage(imageBuffer: ArrayBuffer, apiKey: str
 
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       const currentKey = keys[(attempt + Math.floor(Math.random() * keys.length)) % keys.length];
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${currentKey}`;
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${FLASH_FIRST_MODELS[attempt % 2]}:generateContent?key=${currentKey}`;
       
       try {
         const response = await fetch(url, {
