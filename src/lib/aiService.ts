@@ -292,7 +292,9 @@ async function renderPdfFirstPagesToJpeg(
 
     for (let i = 1; i <= numPages; i++) {
       const page = await pdf.getPage(i);
-      const viewport = page.getViewport({ scale: 1.25 });
+      const baseViewport = page.getViewport({ scale: 1 });
+      const targetScale = Math.min(1.25, 1200 / Math.max(baseViewport.width, 1));
+      const viewport = page.getViewport({ scale: targetScale });
       const canvas = document.createElement('canvas');
       const context = canvas.getContext('2d');
       if (!context) throw new Error('Canvas context unavailable');
@@ -300,7 +302,7 @@ async function renderPdfFirstPagesToJpeg(
       canvas.width = viewport.width;
 
       await page.render({ canvasContext: context, viewport, canvas }).promise;
-      const dataUrl = canvas.toDataURL('image/jpeg', 0.75);
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.68);
       dataList.push(dataUrl.split(',')[1]);
     }
     if (dataList.length > 0) {
@@ -514,7 +516,7 @@ export async function summarizeDocument(pdfBuffer: ArrayBuffer, apiKey?: string)
         for (const modelName of modelsToTry) {
           if (switchKeyNow) break;
           const controller = new AbortController();
-          const timeoutId = setTimeout(() => controller.abort(), 15000);
+          const timeoutId = setTimeout(() => controller.abort(), 22000);
           try {
             const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${currentKey}`;
             const generationConfig: any = {
@@ -540,15 +542,26 @@ export async function summarizeDocument(pdfBuffer: ArrayBuffer, apiKey?: string)
               const data = await response.json();
               const aiText = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
               if (aiText) {
+                const normalizeParsed = (val: any): DocumentInfo | null => {
+                  const obj = Array.isArray(val) ? val[0] : val;
+                  if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+                    return obj as DocumentInfo;
+                  }
+                  return null;
+                };
                 try {
-                  return JSON.parse(aiText);
+                  const parsed = normalizeParsed(JSON.parse(aiText));
+                  if (parsed) return parsed;
+                  lastErrorReason = 'AI ตอบกลับรูปแบบข้อมูลไม่ถูกต้อง';
                 } catch {
                   console.warn('[summarizeDocument] AI returned non-JSON, trying to extract...', aiText);
                   const cleaned = aiText.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
-                  const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
+                  const jsonMatch = cleaned.match(/(\{[\s\S]*\}|\[[\s\S]*\])/);
                   if (jsonMatch) {
                     try {
-                      return JSON.parse(jsonMatch[0]);
+                      const parsed = normalizeParsed(JSON.parse(jsonMatch[0]));
+                      if (parsed) return parsed;
+                      lastErrorReason = 'AI ตอบกลับรูปแบบข้อมูลไม่ถูกต้อง';
                     } catch {
                       lastErrorReason = 'AI ตอบกลับไม่ครบถ้วน (JSON parse error)';
                     }
@@ -579,8 +592,8 @@ export async function summarizeDocument(pdfBuffer: ArrayBuffer, apiKey?: string)
             }
           } catch (err: any) {
             if (err?.name === 'AbortError') {
-              console.warn(`[summarizeDocument] ${modelName} timeout (15s)`);
-              lastErrorReason = 'การสแกนใช้เวลานานเกินกำหนด (Timeout 15 วินาที)';
+              console.warn(`[summarizeDocument] ${modelName} timeout (22s)`);
+              lastErrorReason = 'การสแกนใช้เวลานานเกินกำหนด (Timeout 22 วินาที)';
             } else {
               console.warn(`[summarizeDocument] ${modelName} network error:`, err);
               lastErrorReason = 'ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์ Gemini API ได้';

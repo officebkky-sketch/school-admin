@@ -81,7 +81,7 @@ async function callGemini(
     for (const model of models) {
       if (switchKeyNow) break;
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 15000);
+      const timeoutId = setTimeout(() => controller.abort(), 22000);
       try {
         const parts: any[] = [];
         if (inlineImageData) {
@@ -381,8 +381,11 @@ ${customSop ? `\n[แนวปฏิบัติเฉพาะและภา�
       let parsedInfo: any = {};
       try {
         const cleaned = aiResponseJson.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
-        const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
-        if (jsonMatch) parsedInfo = JSON.parse(jsonMatch[0]);
+        const jsonMatch = cleaned.match(/(\{[\s\S]*\}|\[[\s\S]*\])/);
+        if (jsonMatch) {
+          const parsed = JSON.parse(jsonMatch[0]);
+          parsedInfo = Array.isArray(parsed) ? (parsed[0] || {}) : parsed;
+        }
       } catch (e) {
         console.error('[OCR PROCESS] JSON parse error:', e);
         throw new Error('AI ตอบกลับไม่เป็นรูปแบบ JSON ที่สมบูรณ์');
