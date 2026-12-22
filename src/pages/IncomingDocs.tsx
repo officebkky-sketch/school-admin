@@ -15,6 +15,7 @@ import {
 import type { DirectorIdentitySettings, ExecutiveProfileLike } from '../lib/directorIdentity';
 import { summarizeDocument } from '../lib/aiService';
 import { formatDateDMY } from '../lib/dateUtils';
+import { toast } from '../lib/toast';
 import Modal from '../components/Modal';
 import PdfStampPlacer from '../components/PdfStampPlacer';
 import EndorsementQuickBank from '../components/EndorsementQuickBank';
@@ -1019,14 +1020,23 @@ export default function IncomingDocs() {
         .select('gemini_api_key, ai_cowork_api_key')
         .limit(1)
         .maybeSingle();
-      const rawApiKey = sets?.ai_cowork_api_key || sets?.gemini_api_key || '';
-      const apiKey = rawApiKey.trim();
+      // รวม API Key ทั้ง 2 ช่องเข้าด้วยกัน (คั่นด้วย ,) เพื่อให้มีคีย์สำรองอัตโนมัติ
+      const combinedKeys = [sets?.gemini_api_key || '', sets?.ai_cowork_api_key || '']
+        .flatMap(k => k.split(/[\n,;\s]+/))
+        .map(k => k.trim())
+        .filter(Boolean);
+      const uniqueKeys = Array.from(new Set(combinedKeys));
+      const apiKey = uniqueKeys.join(',');
       if (!apiKey) {
-        console.warn('ยังไม่ได้ระบุ Gemini API Key ในการตั้งค่าระบบ');
+        toast.warning('ยังไม่ได้ตั้งค่า Gemini API Key', 'กรุณาไปที่เมนูตั้งค่าระบบเพื่อระบุ Gemini API Key ก่อนให้ชบาอ่านหนังสือ');
         return;
       }
       const buffer = await fileToScan.arrayBuffer();
       const info = await summarizeDocument(buffer, apiKey);
+
+      if (info.errorReason) {
+        toast.error('ชบาไม่สามารถสแกนเอกสารได้', info.errorReason, 6000);
+      }
 
       let score = 0;
       const total = 5;
@@ -1124,8 +1134,13 @@ export default function IncomingDocs() {
         urgency: info.urgency || prev.urgency,
         action_deadline: info.action_deadline || prev.action_deadline
       }));
+
+      if (!info.errorReason && score > 0) {
+        toast.success('ชบาสแกนเอกสารสำเร็จ', `สกัดข้อมูลอัตโนมัติได้ ${score}/${total} ฟิลด์`);
+      }
     } catch (err: any) {
       console.warn('Auto AI Scan failed:', err);
+      toast.error('เกิดข้อผิดพลาดในการสแกน AI', err?.message || 'กรุณาลองใหม่อีกครั้ง', 6000);
     } finally {
       setIsScanningAI(false);
     }

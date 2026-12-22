@@ -56,18 +56,17 @@ async function callGemini(
 ): Promise<string> {
   // รองรับโมเดลทางการของ Google Gemini ตามลำดับความเร็วและเวอร์ชันที่ Active จริง
   const models = [
-    "gemini-3.1-flash-lite",
-    "gemini-3.5-flash-lite",
-    "gemini-3.8-flash",
-    "gemini-3.7-flash",
-    "gemini-3.5-flash",
-    "gemini-2.5-flash"
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-2.0-flash",
+    "gemini-3.1-flash-lite-preview",
+    "gemini-3-flash-preview"
   ];
   
   for (const model of models) {
-    // กำหนด Timeout 10 วินาทีต่อคำขอ เพื่อไม่ให้ Serverless Function ค้าง
+    // กำหนด Timeout 20 วินาทีต่อคำขอ เพื่อรองรับ PDF สแกนขนาดใหญ่
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 10000);
+    const timeoutId = setTimeout(() => controller.abort(), 20000);
     try {
       const parts: any[] = [];
       if (inlineImageData) {

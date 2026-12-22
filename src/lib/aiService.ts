@@ -336,13 +336,15 @@ function toBase64(buffer: ArrayBuffer): string {
 }
 
 const FLASH_FIRST_MODELS = [
-  'gemini-3.1-flash-lite',
-  'gemini-3.5-flash-lite',
-  'gemini-3.8-flash',
-  'gemini-3.7-flash',
-  'gemini-3.5-flash',
-  'gemini-2.5-flash'
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
+  'gemini-2.0-flash',
+  'gemini-3.1-flash-lite-preview',
+  'gemini-3-flash-preview'
 ];
+
+let availableModelsCache: { keyPrefix: string; timestamp: number; models: string[] } | null = null;
+const MODELS_CACHE_TTL_MS = 5 * 60 * 1000;
 
 let summarizeContextCache: {
   timestamp: number;
@@ -354,6 +356,11 @@ const SUMMARIZE_CACHE_TTL_MS = 5 * 60 * 1000;
 export async function getAvailableModels(apiKey: string): Promise<string[]> {
   const keys = getApiKeyList(apiKey);
   if (keys.length === 0) return [];
+
+  const keyPrefix = keys[0].slice(0, 10);
+  if (availableModelsCache && availableModelsCache.keyPrefix === keyPrefix && Date.now() - availableModelsCache.timestamp < MODELS_CACHE_TTL_MS) {
+    return availableModelsCache.models;
+  }
   
   // โมเดลหลักทางการของ Google Gemini API ตามลำดับความเร็วและเสถียร (Rule M: Flash-First)
   const RECOMMENDED_MODELS = FLASH_FIRST_MODELS;
@@ -379,15 +386,21 @@ export async function getAvailableModels(apiKey: string): Promise<string[]> {
           })
           .map((m: any) => m.name.replace('models/', ''));
         
-        // คัดกรองเฉพาะโมเดลแนะนำที่มีอยู่ในสิทธิ์การใช้งาน
-        const available = RECOMMENDED_MODELS.filter(m => apiModels.includes(m));
-        if (available.length > 0) {
-          return available;
+        // คัดกรองโมเดลแนะนำที่มีอยู่ในสิทธิ์การใช้งาน และเสริมด้วยโมเดล flash อื่นๆ ที่รองรับ
+        const preferred = RECOMMENDED_MODELS.filter(m => apiModels.includes(m));
+        const extraFlash = apiModels.filter(m => m.includes('flash') && !preferred.includes(m)).slice(0, 3);
+        const combined = [...preferred, ...extraFlash];
+
+        if (combined.length > 0) {
+          availableModelsCache = { keyPrefix, timestamp: Date.now(), models: combined };
+          return combined;
         }
 
         // หากไม่มีตัวแนะนำเลย ให้เลือกเฉพาะตัวที่รองรับ generateContent
         if (apiModels.length > 0) {
-          return apiModels.slice(0, 3);
+          const fallbackList = apiModels.slice(0, 4);
+          availableModelsCache = { keyPrefix, timestamp: Date.now(), models: fallbackList };
+          return fallbackList;
         }
       }
     } catch (e) {
@@ -409,6 +422,7 @@ export interface DocumentInfo {
   suggested_assignee_name?: string;
   suggested_assignee_id?: string;
   suggested_reason?: string;
+  errorReason?: string;
 }
 
 export async function summarizeDocument(pdfBuffer: ArrayBuffer, apiKey?: string): Promise<DocumentInfo> {
@@ -466,8 +480,8 @@ export async function summarizeDocument(pdfBuffer: ArrayBuffer, apiKey?: string)
         }
       }
 
-      // ใช้ Flash-First Priority Chain โดยตรง ไม่ต้องเสียเวลายิง List Models ก่อนทุกครั้ง
-      const modelsToTry = FLASH_FIRST_MODELS;
+      // เลือกเฉพาะโมเดลที่บัญชีมีสิทธิ์ใช้งานจริง (มี Cache 5 นาที) เพื่อป้องกัน 404 ซ้ำ
+      const modelsToTry = await getAvailableModels(keys[0]);
       const textForPrompt = hasExtractedText ? extractedText.slice(0, 3500) : '';
 
       const prompt = `คุณคือผู้ช่วยงานสารบรรณโรงเรียน จงวิเคราะห์หนังสือราชการนี้และสกัดข้อมูลออกมาเป็น JSON format เท่านั้น โดยมีฟิลด์ดังนี้:
@@ -500,18 +514,22 @@ export async function summarizeDocument(pdfBuffer: ArrayBuffer, apiKey?: string)
         baseContents = [{ parts: [...mediaParts, { text: prompt }] }];
       }
 
-      const maxAttempts = 2;
+      const maxAttempts = Math.max(keys.length, 2);
+      let lastErrorReason = '';
+
       for (let attempt = 0; attempt < maxAttempts; attempt++) {
-        const currentKey = keys[(attempt + Math.floor(Math.random() * keys.length)) % keys.length];
+        const currentKey = keys[attempt % keys.length];
+        let switchKeyNow = false;
 
         for (const modelName of modelsToTry) {
+          if (switchKeyNow) break;
           const controller = new AbortController();
-          const timeoutId = setTimeout(() => controller.abort(), 10000);
+          const timeoutId = setTimeout(() => controller.abort(), 25000);
           try {
             const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${currentKey}`;
             const generationConfig: any = {
               temperature: 0.1,
-              maxOutputTokens: 800,
+              maxOutputTokens: 2048,
               response_mime_type: "application/json"
             };
             if (modelName.startsWith('gemini-2.5')) {
@@ -535,14 +553,48 @@ export async function summarizeDocument(pdfBuffer: ArrayBuffer, apiKey?: string)
                 try {
                   return JSON.parse(aiText);
                 } catch {
-                  console.warn('AI returned non-JSON, trying to fix...', aiText);
-                  const jsonMatch = aiText.match(/\{[\s\S]*\}/);
-                  if (jsonMatch) return JSON.parse(jsonMatch[0]);
+                  console.warn('[summarizeDocument] AI returned non-JSON, trying to extract...', aiText);
+                  const cleaned = aiText.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
+                  const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
+                  if (jsonMatch) {
+                    try {
+                      return JSON.parse(jsonMatch[0]);
+                    } catch {
+                      lastErrorReason = 'AI ตอบกลับไม่ครบถ้วน (JSON parse error)';
+                    }
+                  } else {
+                    lastErrorReason = 'AI ไม่ได้ตอบกลับเป็นรูปแบบ JSON';
+                  }
                 }
+              } else {
+                lastErrorReason = 'AI ไม่ได้ส่งข้อความตอบกลับ';
+              }
+            } else {
+              const errBody = await response.json().catch(() => ({}));
+              const errMsg = errBody?.error?.message || `HTTP ${response.status}`;
+              console.warn(`[summarizeDocument] ${modelName} failed (${response.status}):`, errMsg);
+
+              if (response.status === 400 || response.status === 403) {
+                lastErrorReason = `API Key ไม่ถูกต้องหรือถูกจำกัดสิทธิ์ (${response.status})`;
+                if (errMsg.toLowerCase().includes('api key')) {
+                  switchKeyNow = true;
+                }
+              } else if (response.status === 429) {
+                lastErrorReason = 'โควตา Gemini API เต็มชั่วคราว (429)';
+              } else if (response.status === 404) {
+                lastErrorReason = `ไม่พบโมเดล ${modelName} (404)`;
+              } else {
+                lastErrorReason = `เกิดข้อผิดพลาดจาก Gemini API (${response.status})`;
               }
             }
-          } catch {
-            // Silent fail and fallback to next model/attempt
+          } catch (err: any) {
+            if (err?.name === 'AbortError') {
+              console.warn(`[summarizeDocument] ${modelName} timeout (25s)`);
+              lastErrorReason = 'การสแกนใช้เวลานานเกินกำหนด (Timeout 25 วินาที)';
+            } else {
+              console.warn(`[summarizeDocument] ${modelName} network error:`, err);
+              lastErrorReason = 'ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์ Gemini API ได้';
+            }
           } finally {
             clearTimeout(timeoutId);
           }
@@ -551,15 +603,34 @@ export async function summarizeDocument(pdfBuffer: ArrayBuffer, apiKey?: string)
           await new Promise(r => setTimeout(r, 800));
         }
       }
+
+      if (extractedText.trim().length > 0) {
+        const cleanText = extractedText.replace(/\s+/g, ' ').trim();
+        return {
+          summary: cleanText.slice(0, 150) + (cleanText.length > 150 ? '...' : ''),
+          errorReason: lastErrorReason || 'ไม่สามารถสกัดข้อมูลด้วย AI ได้'
+        };
+      }
+
+      return {
+        summary: 'ไม่สามารถสรุปเนื้อหาได้',
+        errorReason: lastErrorReason || 'ไม่สามารถอ่านไฟล์สแกนด้วย AI ได้'
+      };
     }
   }
 
   if (extractedText.trim().length > 0) {
     const cleanText = extractedText.replace(/\s+/g, ' ').trim();
-    return { summary: cleanText.slice(0, 150) + (cleanText.length > 150 ? '...' : '') };
+    return {
+      summary: cleanText.slice(0, 150) + (cleanText.length > 150 ? '...' : ''),
+      errorReason: 'ยังไม่ได้ตั้งค่า Gemini API Key ในระบบ'
+    };
   }
 
-  return { summary: 'ไม่สามารถสรุปเนื้อหาได้' };
+  return {
+    summary: 'ไม่สามารถสรุปเนื้อหาได้',
+    errorReason: 'ยังไม่ได้ตั้งค่า Gemini API Key ในระบบ'
+  };
 }
 
 export async function generateAIDraft(prompt: string, apiKey?: string): Promise<string> {
