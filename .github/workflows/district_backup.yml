@@ -34,6 +34,9 @@ jobs:
           python -m pip install --upgrade pip
           pip install requests urllib3 pymupdf playwright
           playwright install chromium
+          mkdir -p /tmp/pdfdeps
+          npm install --prefix /tmp/pdfdeps --no-save pdf-lib @pdf-lib/fontkit
+          ln -sfn /tmp/pdfdeps/node_modules node_modules
       - env:
           SUPABASE_URL: ${{ secrets.KKY_SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.KKY_SUPABASE_KEY }}
@@ -63,6 +66,9 @@ jobs:
           python -m pip install --upgrade pip
           pip install requests urllib3 pymupdf playwright
           playwright install chromium
+          mkdir -p /tmp/pdfdeps
+          npm install --prefix /tmp/pdfdeps --no-save pdf-lib @pdf-lib/fontkit
+          ln -sfn /tmp/pdfdeps/node_modules node_modules
       - env:
           SUPABASE_URL: ${{ secrets.WTK_SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.WTK_SUPABASE_KEY }}
