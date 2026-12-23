@@ -1016,6 +1016,101 @@ async function applyStampsOnServer(pdfBuffer: ArrayBuffer, directorData: Directo
   }
 }
 
+/** ปลุก GitHub Actions Cloud Backup แบบ On-Demand เฉพาะเมื่อคอมหลักออฟไลน์เกิน 5 นาที */
+async function maybeDispatchCloudBackup(
+  supabase: any,
+  settings: any,
+  botToken: string,
+  chatId: number,
+  actionLabel: string
+): Promise<void> {
+  try {
+    const { data: hb } = await supabase
+      .from('district_doc_queue')
+      .select('subject, updated_at')
+      .eq('external_id', '__watcher_heartbeat__')
+      .maybeSingle();
+
+    if (hb?.subject === 'local' && hb?.updated_at) {
+      const ageSec = (Date.now() - Date.parse(String(hb.updated_at))) / 1000;
+      if (Number.isFinite(ageSec) && ageSec <= 300) {
+        return; // เครื่องหลักออนไลน์อยู่ — ให้ Watcher บนคอมจัดการภายใน 5 วิ
+      }
+    }
+
+    const token = String(process.env.GITHUB_DISPATCH_TOKEN || process.env.GITHUB_ACTIONS_TOKEN || '').trim();
+    if (!token) {
+      console.warn('[CLOUD-BACKUP] Local watcher offline and GITHUB_DISPATCH_TOKEN is not set.');
+      await sendTelegramMessage(
+        botToken,
+        chatId,
+        `ℹ️ <i>ขณะนี้คอมหลักปิดอยู่ และยังไม่ได้ตั้งค่า <code>GITHUB_DISPATCH_TOKEN</code> บน Vercel จึงยังไม่สามารถปลุก Cloud Backup อัตโนมัติได้ คำสั่งจะทำงานทันทีเมื่อเปิดคอมค่ะ</i>`
+      );
+      return;
+    }
+
+    const schoolName = String(settings?.school_name || '');
+    const sbUrl = String(process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').toLowerCase();
+    const schoolKey =
+      schoolName.includes('วัดท่าควาย') || sbUrl.includes('hvziwrrgpnlsbhiicmsc')
+        ? 'watthakhwai'
+        : schoolName.includes('บ้านควนโคกยา') || sbUrl.includes('vzrrpxrmtjpgfbbvhjra')
+          ? 'khuankhokya'
+          : 'all';
+
+    const repo = String(process.env.GITHUB_DISPATCH_REPO || 'officebkky-sketch/school-admin').trim();
+    const workflow = String(process.env.GITHUB_DISPATCH_WORKFLOW || 'district_backup.yml').trim();
+    const ref = String(process.env.GITHUB_DISPATCH_REF || 'multischool').trim();
+    const dispatchUrl = `https://api.github.com/repos/${repo}/actions/workflows/${workflow}/dispatches`;
+    const headers = {
+      'Authorization': `Bearer ${token}`,
+      'Accept': 'application/vnd.github+json',
+      'X-GitHub-Api-Version': '2022-11-28',
+      'Content-Type': 'application/json',
+      'User-Agent': 'school-admin-telegram-webhook',
+    };
+
+    let resp = await fetchWithTimeout(dispatchUrl, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ ref, inputs: { school: schoolKey } }),
+    }, 8000);
+
+    // Fallback กรณีไฟล์ district_backup.yml บน GitHub ยังไม่ได้อัปเดตให้รับ inputs.school
+    if (resp.status === 422) {
+      const errTxt = await resp.text().catch(() => '');
+      if (/inputs/i.test(errTxt)) {
+        resp = await fetchWithTimeout(dispatchUrl, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ ref }),
+        }, 8000);
+      } else {
+        console.error(`[CLOUD-BACKUP] Dispatch failed HTTP 422: ${errTxt}`);
+      }
+    }
+
+    if (resp.ok) {
+      console.log(`[CLOUD-BACKUP] Dispatched ${workflow} (${schoolKey}) for "${actionLabel}"`);
+      await sendTelegramMessage(
+        botToken,
+        chatId,
+        `🖥️ <i>ขณะนี้คอมหลักปิดอยู่ กำลังปลุก Cloud Backup ขึ้นมาดำเนินการ "${escapeHtml(actionLabel)}" ให้ค่ะ (รอประมาณ 1–2 นาที)</i>`
+      );
+    } else {
+      const errBody = await resp.text().catch(() => '');
+      console.error(`[CLOUD-BACKUP] Dispatch failed HTTP ${resp.status}: ${errBody.slice(0, 300)}`);
+      await sendTelegramMessage(
+        botToken,
+        chatId,
+        `⚠️ <i>ไม่สามารถปลุก Cloud Backup ได้ในขณะนี้ คำสั่งถูกบันทึกไว้ในคิวแล้วและจะทำงานทันทีเมื่อเปิดคอมค่ะ</i>`
+      );
+    }
+  } catch (err) {
+    console.error('[CLOUD-BACKUP] Dispatch exception:', err);
+  }
+}
+
 /** ฟังก์ชันดำเนินการส่งต่องานให้ครูท่านอื่นเฉพาะบุคคล (1-on-1 ไม่ส่งเข้ากลุ่มกลาง) */
 async function executeForwardAssignment(
   assignId: string,
@@ -2008,6 +2103,7 @@ export default async function handler(req: any, res: any) {
           }]);
           await answerCallbackQuery(botToken, callbackQuery.id, '🔍 กำลังตรวจสอบหนังสือเขตให้ค่ะ...');
           await sendTelegramMessage(botToken, callbackChatId, '🔍 <b>รับคำสั่งแล้วค่ะ</b> กำลังเข้าไปเช็กหนังสือเข้าใหม่ในเว็บเขต สพป.พัทลุง เขต 2 สักครู่นะคะ...');
+          try { waitUntil(maybeDispatchCloudBackup(supabase, settings, botToken, callbackChatId, 'เช็กหนังสือเข้าใหม่')); } catch { await maybeDispatchCloudBackup(supabase, settings, botToken, callbackChatId, 'เช็กหนังสือเข้าใหม่'); }
           return res.status(200).json({ ok: true });
         }
 
@@ -2018,6 +2114,7 @@ export default async function handler(req: any, res: any) {
             requested_by_chat_id: String(callbackChatId),
           }]);
           await answerCallbackQuery(botToken, callbackQuery.id, '📋 กำลังดึงการ์ดหนังสือที่ยังค้างรอตรวจมาให้ค่ะ...');
+          try { waitUntil(maybeDispatchCloudBackup(supabase, settings, botToken, callbackChatId, 'ดึงการ์ดหนังสือค้างรอตรวจ')); } catch { await maybeDispatchCloudBackup(supabase, settings, botToken, callbackChatId, 'ดึงการ์ดหนังสือค้างรอตรวจ'); }
           return res.status(200).json({ ok: true });
         }
 
@@ -2029,6 +2126,7 @@ export default async function handler(req: any, res: any) {
           }]);
           await answerCallbackQuery(botToken, callbackQuery.id, '📨 รับคำสั่งเสนอ ผอ. ทั้งหมดแล้วค่ะ...');
           await sendTelegramMessage(botToken, callbackChatId, '📨 <b>กำลังประทับตราเสนอ ผอ. และส่งแจ้งเตือนทุกฉบับที่ลงรับไว้แล้วค่ะ...</b>');
+          try { waitUntil(maybeDispatchCloudBackup(supabase, settings, botToken, callbackChatId, 'เสนอ ผอ. ทั้งหมด')); } catch { await maybeDispatchCloudBackup(supabase, settings, botToken, callbackChatId, 'เสนอ ผอ. ทั้งหมด'); }
           return res.status(200).json({ ok: true });
         }
 
@@ -2117,6 +2215,15 @@ export default async function handler(req: any, res: any) {
                   ? '📨 รับคำสั่งเสนอ ผอ. แล้วค่ะ กำลังลงแสตมป์เสนอและส่งแจ้ง ผอ. ให้ค่ะ...'
                   : '📄 กำลังดึงไฟล์จากเว็บเขตส่งเข้าแชทให้ค่ะ...';
           await answerCallbackQuery(botToken, callbackQuery.id, ackText);
+          const dispatchLabel =
+            action === 'dist_accept'
+              ? 'ลงรับหนังสือเข้าระบบ'
+              : action === 'dist_ignore'
+                ? 'ข้ามและจัดเก็บบนเว็บเขต'
+                : action === 'dist_propose'
+                  ? 'เสนอ ผอ.'
+                  : 'ส่งไฟล์จากเว็บเขต';
+          try { waitUntil(maybeDispatchCloudBackup(supabase, settings, botToken, callbackChatId, dispatchLabel)); } catch { await maybeDispatchCloudBackup(supabase, settings, botToken, callbackChatId, dispatchLabel); }
           return res.status(200).json({ ok: true });
         }
       }
@@ -3336,6 +3443,7 @@ export default async function handler(req: any, res: any) {
             requested_by_chat_id: String(chatId),
           }]);
           await sendTelegramMessage(botToken, chatId, '📋 <b>กำลังดึงการ์ดหนังสือที่ยังค้างรอตรวจส่งกลับมาให้ค่ะ...</b>');
+          try { waitUntil(maybeDispatchCloudBackup(supabase, settings, botToken, chatId, 'ดึงการ์ดหนังสือค้างรอตรวจ')); } catch { await maybeDispatchCloudBackup(supabase, settings, botToken, chatId, 'ดึงการ์ดหนังสือค้างรอตรวจ'); }
           return res.status(200).json({ ok: true });
         }
         if (lowerText.startsWith('/propose_all')) {
@@ -3345,6 +3453,7 @@ export default async function handler(req: any, res: any) {
             requested_by_chat_id: String(chatId),
           }]);
           await sendTelegramMessage(botToken, chatId, '📨 <b>กำลังประทับตราเสนอ ผอ. และส่งแจ้งเตือนทุกฉบับที่ลงรับไว้แล้วค่ะ...</b>');
+          try { waitUntil(maybeDispatchCloudBackup(supabase, settings, botToken, chatId, 'เสนอ ผอ. ทั้งหมด')); } catch { await maybeDispatchCloudBackup(supabase, settings, botToken, chatId, 'เสนอ ผอ. ทั้งหมด'); }
           return res.status(200).json({ ok: true });
         }
         await supabase.from('district_doc_queue').insert([{
@@ -3353,6 +3462,7 @@ export default async function handler(req: any, res: any) {
           requested_by_chat_id: String(chatId),
         }]);
         await sendTelegramMessage(botToken, chatId, '🔍 <b>รับคำสั่งแล้วค่ะ!</b> กำลังเข้าไปเช็กหนังสือเข้าใหม่ในเว็บเขต สพป.พัทลุง เขต 2 สักครู่นะคะ...');
+        try { waitUntil(maybeDispatchCloudBackup(supabase, settings, botToken, chatId, 'เช็กหนังสือเข้าใหม่')); } catch { await maybeDispatchCloudBackup(supabase, settings, botToken, chatId, 'เช็กหนังสือเข้าใหม่'); }
         return res.status(200).json({ ok: true });
       }
 
