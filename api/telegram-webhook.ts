@@ -1059,17 +1059,32 @@ async function executeForwardAssignment(
       ? `[ส่งต่อจาก ${senderName}]: ${customInstruction.trim()}`
       : `[ส่งต่อจาก ${senderName}]: ${oldAssign.instruction || 'โปรดดำเนินการตามหนังสือฉบับนี้'}`;
 
-    // 2. สร้าง record การมอบหมายงานใหม่ใน doc_assignments ให้ครูปลายทาง
-    const { data: newAssign, error: insertErr } = await supabase
+    // 2. สร้าง record การมอบหมายงานใหม่ใน doc_assignments ให้ครูปลายทาง (บันทึกสายงานส่งต่อ + fallback กรณียังไม่รัน migration)
+    const baseInsertPayload = {
+      doc_id: oldAssign.doc_id,
+      assignee_id: targetTeacherId,
+      instruction: finalInstruction,
+      status: 'pending'
+    };
+    let { data: newAssign, error: insertErr } = await supabase
       .from('doc_assignments')
       .insert({
-        doc_id: oldAssign.doc_id,
-        assignee_id: targetTeacherId,
-        instruction: finalInstruction,
-        status: 'pending'
+        ...baseInsertPayload,
+        parent_assignment_id: oldAssign.id,
+        forwarded_by_teacher_id: oldAssign.assignee_id || null
       })
       .select()
       .single();
+
+    if (insertErr && (insertErr.code === '42703' || String(insertErr.message || '').includes('parent_assignment_id') || String(insertErr.message || '').includes('forwarded_by_teacher_id'))) {
+      const retry = await supabase
+        .from('doc_assignments')
+        .insert(baseInsertPayload)
+        .select()
+        .single();
+      newAssign = retry.data;
+      insertErr = retry.error;
+    }
 
     if (insertErr || !newAssign) {
       console.error('[FWD ASSIGN ERROR]', insertErr);
@@ -1931,13 +1946,17 @@ export default async function handler(req: any, res: any) {
       // 2. ดึงข้อมูล Profile ของผู้กดปุ่มเพื่อตรวจสอบสิทธิ์
       const { data: profileLinked, error: linkErr } = await supabase
         .from('profiles')
-        .select('id, display_name, role, signature_url, email, telegram_chat_id, extra_permissions')
+        .select('id, display_name, role, status, signature_url, email, telegram_chat_id, extra_permissions')
         .eq('telegram_chat_id', String(userTelegramId))
         
         .maybeSingle();
 
       if (linkErr || !profileLinked) {
         await sendTelegramMessage(botToken, callbackChatId, '❌ ขออภัยค่ะ ชบาหาบัญชีที่ผูกกับ Telegram ของคุณครูไม่พบค่ะ กรุณาผูกบัญชีของท่านในระบบก่อนใช้งานฟังก์ชันนี้หน้าตู้ควบคุมนะคะ 🌸');
+        return res.status(200).json({ ok: true });
+      }
+      if (profileLinked.status && String(profileLinked.status).toLowerCase() !== 'active') {
+        await answerCallbackQuery(botToken, callbackQuery.id, '⚠️ บัญชีนี้ถูกระงับการใช้งานแล้วค่ะ', true);
         return res.status(200).json({ ok: true });
       }
 
@@ -3069,6 +3088,153 @@ export default async function handler(req: any, res: any) {
           console.error('handleRejectDoc error:', err);
           await answerCallbackQuery(botToken, callbackQuery.id, `❌ ไม่สามารถทำรายการได้: ${err.message}`, true);
         }
+      } else if (action === 'asg_files') {
+        const assignId = params.get('id');
+        if (!assignId) {
+          await answerCallbackQuery(botToken, callbackQuery.id, '❌ ไม่พบรหัสรายการงานค่ะ', true);
+          return res.status(200).json({ ok: true });
+        }
+
+        const { data: assign, error: assignErr } = await supabase
+          .from('doc_assignments')
+          .select('id, incoming_docs(doc_number, subject, file_url, attachment_urls)')
+          .eq('id', assignId)
+          .maybeSingle();
+
+        const doc = (assign as any)?.incoming_docs;
+        if (assignErr || !assign || !doc) {
+          await answerCallbackQuery(botToken, callbackQuery.id, '❌ ไม่พบข้อมูลหนังสือฉบับนี้ในระบบค่ะ', true);
+          return res.status(200).json({ ok: true });
+        }
+
+        await answerCallbackQuery(botToken, callbackQuery.id, '📎 กำลังดึงไฟล์ส่งเข้าแชทนี้ให้ค่ะ...');
+
+        const parseUrls = (raw: any): string[] => {
+          if (Array.isArray(raw)) return raw.filter((u): u is string => typeof u === 'string' && u.trim().length > 0);
+          if (typeof raw === 'string' && raw.trim().startsWith('[')) {
+            try {
+              const p = JSON.parse(raw);
+              return Array.isArray(p) ? p.filter((u): u is string => typeof u === 'string' && u.trim().length > 0) : [];
+            } catch {
+              return [];
+            }
+          }
+          return [];
+        };
+
+        const fileItems: { label: string; url: string; baseName: string }[] = [];
+        const safeNo = String(doc.doc_number || 'doc').replace(/[^\w.-]+/g, '_');
+        if (doc.file_url && /^https?:\/\//i.test(String(doc.file_url).trim())) {
+          fileItems.push({ label: 'หนังสือนำ/ฉบับสั่งการ', url: String(doc.file_url).trim(), baseName: `doc_${safeNo}_main` });
+        }
+        parseUrls(doc.attachment_urls).forEach((u, idx) => {
+          const clean = u.trim();
+          if (/^https?:\/\//i.test(clean)) {
+            fileItems.push({ label: `ไฟล์แนบที่ ${idx + 1}`, url: clean, baseName: `doc_${safeNo}_att${idx + 1}` });
+          }
+        });
+
+        if (fileItems.length === 0) {
+          await sendTelegramMessage(botToken, callbackChatId, 'ℹ️ หนังสือฉบับนี้ไม่มีไฟล์แนบในระบบค่ะ');
+          return res.status(200).json({ ok: true });
+        }
+
+        const sendFilesTask = async () => {
+          const MAX_BYTES = 15 * 1024 * 1024;
+          const fallbackLinks: string[] = [];
+
+          const toDirectDownloadUrl = (rawUrl: string): { url: string; driveId?: string } => {
+            const mFile = rawUrl.match(/drive\.google\.com\/file\/d\/([^/?#]+)/i);
+            if (mFile?.[1]) return { url: `https://drive.google.com/uc?export=download&id=${mFile[1]}`, driveId: mFile[1] };
+            const mOpen = rawUrl.match(/drive\.google\.com\/(?:open|uc)\?[^#]*\bid=([^&#]+)/i);
+            if (mOpen?.[1]) return { url: `https://drive.google.com/uc?export=download&id=${mOpen[1]}`, driveId: mOpen[1] };
+            return { url: rawUrl };
+          };
+
+          const guessExt = (contentType: string, disposition: string, rawUrl: string): string => {
+            const dispMatch = disposition.match(/filename\*?=(?:UTF-8'')?["']?([^"';]+)/i);
+            if (dispMatch?.[1]) {
+              const em = dispMatch[1].match(/\.([a-z0-9]{2,5})$/i);
+              if (em?.[1]) return em[1].toLowerCase();
+            }
+            const ct = contentType.toLowerCase();
+            if (ct.includes('pdf')) return 'pdf';
+            if (ct.includes('wordprocessingml')) return 'docx';
+            if (ct.includes('msword')) return 'doc';
+            if (ct.includes('spreadsheetml')) return 'xlsx';
+            if (ct.includes('ms-excel')) return 'xls';
+            if (ct.includes('jpeg') || ct.includes('jpg')) return 'jpg';
+            if (ct.includes('png')) return 'png';
+            const um = rawUrl.split('?')[0].match(/\.([a-z0-9]{2,5})$/i);
+            if (um?.[1]) return um[1].toLowerCase();
+            return 'pdf';
+          };
+
+          const uploadTelegramDoc = async (buf: ArrayBuffer, filename: string, mime: string, caption: string, attempt = 1): Promise<boolean> => {
+            const fd = new FormData();
+            fd.append('chat_id', String(callbackChatId));
+            fd.append('caption', caption.slice(0, 1000));
+            fd.append('document', new Blob([buf], { type: mime || 'application/octet-stream' }), filename);
+            const resp = await fetchWithTimeout(`https://api.telegram.org/bot${botToken}/sendDocument`, { method: 'POST', body: fd }, 25000);
+            if (resp.ok) return true;
+            if (resp.status === 429 && attempt <= 2) {
+              const err = await resp.json().catch(() => ({})) as any;
+              const retryAfter = Number(err?.parameters?.retry_after || 2);
+              if (retryAfter <= 5) {
+                await new Promise(r => setTimeout(r, (retryAfter * 1000) + 300));
+                return uploadTelegramDoc(buf, filename, mime, caption, attempt + 1);
+              }
+            }
+            return false;
+          };
+
+          for (const item of fileItems) {
+            try {
+              const dl = toDirectDownloadUrl(item.url);
+              let resp = await fetchWithTimeout(dl.url, { redirect: 'follow' }, 15000);
+              let ct = resp.headers.get('content-type') || '';
+              if (dl.driveId && ct.toLowerCase().includes('text/html')) {
+                resp = await fetchWithTimeout(`https://drive.usercontent.google.com/download?id=${dl.driveId}&export=download&confirm=t`, { redirect: 'follow' }, 15000);
+                ct = resp.headers.get('content-type') || '';
+              }
+              const cl = Number(resp.headers.get('content-length') || 0);
+              if (!resp.ok || ct.toLowerCase().includes('text/html') || (cl > 0 && cl > MAX_BYTES)) {
+                fallbackLinks.push(`• <a href="${escapeHtml(item.url)}">${escapeHtml(item.label)}</a>`);
+                continue;
+              }
+              const buf = await resp.arrayBuffer();
+              if (buf.byteLength === 0 || buf.byteLength > MAX_BYTES) {
+                fallbackLinks.push(`• <a href="${escapeHtml(item.url)}">${escapeHtml(item.label)}</a>`);
+                continue;
+              }
+              const ext = guessExt(ct, resp.headers.get('content-disposition') || '', item.url);
+              const caption = `📎 ${item.label} | เลขรับ ${doc.doc_number || '-'}\n${doc.subject || ''}`;
+              const ok = await uploadTelegramDoc(buf, `${item.baseName}.${ext}`, ct || 'application/octet-stream', caption);
+              if (!ok) {
+                fallbackLinks.push(`• <a href="${escapeHtml(item.url)}">${escapeHtml(item.label)}</a>`);
+              }
+              await new Promise(r => setTimeout(r, 250));
+            } catch (e) {
+              console.error('[ASG_FILES] download/send failed:', item.url, e);
+              fallbackLinks.push(`• <a href="${escapeHtml(item.url)}">${escapeHtml(item.label)}</a>`);
+            }
+          }
+
+          if (fallbackLinks.length > 0) {
+            await sendTelegramMessage(
+              botToken,
+              callbackChatId,
+              `🔗 <b>ไฟล์ที่ไม่สามารถส่งตรงเข้าแชทได้ (เปิดผ่านลิงก์ด้านล่างได้เลยค่ะ):</b>\n${fallbackLinks.join('\n')}`
+            );
+          }
+        };
+
+        try {
+          waitUntil(sendFilesTask());
+        } catch {
+          await sendFilesTask();
+        }
+        return res.status(200).json({ ok: true });
       } else if (action === 'doc_complete') {
         const docId = params.get('id');
         if (!docId) {

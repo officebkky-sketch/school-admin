@@ -30,7 +30,52 @@ const THAI_PUBLIC_HOLIDAYS: Record<string, string> = {
   '2027-12-10': 'วันรัฐธรรมนูญ', '2027-12-31': 'วันสิ้นปี'
 };
 
-const THAI_MONTHS = ['มกราคม', 'กุมภาพันธ์', 'มีนาคม', 'เมษายน', 'พฤษภาคม', 'มิถุนายน', 'กรกฎาคม', 'สิงหาคม', 'กันยายน', 'ตุลาคม', 'พฤศจิกายน', 'ธันวาคม'];
+const THAI_MONTHS = [
+  'มกราคม', 'กุมภาพันธ์', 'มีนาคม', 'เมษายน', 'พฤษภาคม', 'มิถุนายน',
+  'กรกฎาคม', 'สิงหาคม', 'กันยายน', 'ตุลาคม', 'พฤศจิกายน', 'ธันวาคม'
+];
+
+interface AssignmentRow {
+  id: string;
+  doc_id: string;
+  assignee_id: string;
+  instruction?: string | null;
+  status: string;
+  created_at?: string | null;
+  parent_assignment_id?: string | null;
+  forwarded_by_teacher_id?: string | null;
+  last_reminded_on?: string | null;
+  last_reminded_stage?: string | null;
+}
+
+interface TeacherRow {
+  id: string;
+  prefix?: string | null;
+  first_name?: string | null;
+  last_name?: string | null;
+  email?: string | null;
+  telegram_chat_id?: string | null;
+  status?: string | null;
+}
+
+interface ProfileRow {
+  id: string;
+  display_name?: string | null;
+  email?: string | null;
+  telegram_chat_id?: string | null;
+  status?: string | null;
+}
+
+interface IncomingDocRow {
+  id: string;
+  doc_number?: string | null;
+  subject?: string | null;
+  from_agency?: string | null;
+  action_deadline?: string | null;
+  status?: string | null;
+  file_url?: string | null;
+  attachment_urls?: any;
+}
 
 function getThaiDateInfo(dateObj?: Date | string) {
   let targetDate: Date;
@@ -47,15 +92,11 @@ function getThaiDateInfo(dateObj?: Date | string) {
   const bkkDate = new Date(targetDate.toLocaleString('en-US', { timeZone: 'Asia/Bangkok' }));
   const dayOfWeek = bkkDate.getDay();
   const isWeekend = dayOfWeek === 0 || dayOfWeek === 6;
-  const isoDateStr = bangkokDateStr;
-  const holidayName = THAI_PUBLIC_HOLIDAYS[isoDateStr];
+  const holidayName = THAI_PUBLIC_HOLIDAYS[bangkokDateStr];
   const isHoliday = !!holidayName;
-  const isWorkingDay = !isWeekend && !isHoliday;
-  const thaiYear = year + 543;
-  const thaiMonthName = THAI_MONTHS[month - 1] || '';
-  const thaiDateStr = `${day} ${thaiMonthName} ${thaiYear}`;
+  const thaiDateStr = `${day} ${THAI_MONTHS[month - 1] || ''} ${year + 543}`;
 
-  return { isHoliday, holidayName, isWeekend, isWorkingDay, thaiDateStr, isoDateStr, dayOfWeek };
+  return { isHoliday, holidayName, isWeekend, thaiDateStr, isoDateStr: bangkokDateStr, dayOfWeek };
 }
 
 function isNonWorkingDay(dateObj?: Date | string) {
@@ -70,71 +111,262 @@ function isNonWorkingDay(dateObj?: Date | string) {
   return { isNonWorking: false };
 }
 
-// ── Helper: ส่งข้อความ Telegram ──────────────────────────────────────────────
-async function sendTelegram(token: string, chatId: number, text: string, replyMarkup?: any) {
-  try {
-    await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        chat_id: chatId,
-        text,
-        parse_mode: 'HTML',
-        reply_markup: replyMarkup
-      })
-    });
-  } catch (err) {
-    console.error('[DEADLINE-REMINDER] sendTelegram error:', err);
-  }
+/** แปลง action_deadline เป็น YYYY-MM-DD (ค.ศ.) รองรับข้อมูลปี พ.ศ. เช่น 2569/2570 */
+function normalizeDeadlineToCE(rawDate: string): string | null {
+  if (!rawDate) return null;
+  const m = String(rawDate).trim().match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (!m) return null;
+  let year = parseInt(m[1], 10);
+  const month = m[2].padStart(2, '0');
+  const day = m[3].padStart(2, '0');
+  if (year >= 2400) year -= 543;
+  return `${year}-${month}-${day}`;
 }
 
-// ── Helper: แปลงวันที่เป็นภาษาไทย ────────────────────────────────────────────
-function toThaiDate(isoDate: string): string {
+function formatThaiDeadline(ceDate: string): string {
   try {
-    const d = new Date(isoDate);
-    return d.toLocaleDateString('th-TH', {
-      day: 'numeric',
-      month: 'long',
-      year: 'numeric',
-      timeZone: 'Asia/Bangkok'
-    });
+    const [y, m, d] = ceDate.split('-').map(Number);
+    return `${d} ${THAI_MONTHS[m - 1] || ''} ${y + 543}`;
   } catch {
-    return isoDate;
+    return ceDate;
   }
 }
 
-// ── Helper: ดึงวันที่ปัจจุบันในรูปแบบ YYYY-MM-DD ตามเวลาไทย (Bangkok) ──────────
-function getBangkokDateStr(offsetDays = 0): string {
-  const now = new Date();
-  if (offsetDays) now.setDate(now.getDate() + offsetDays);
-  return now.toLocaleDateString('en-CA', { timeZone: 'Asia/Bangkok' }); // en-CA → YYYY-MM-DD
+function getBangkokTodayStr(): string {
+  return new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Bangkok' });
 }
 
-// ── Helper: คำนวณจำนวนวันคงเหลือ (อิงเวลาไทย) ────────────────────────────────
-function daysUntil(isoDate: string): number {
-  const todayStr = getBangkokDateStr();
+function daysUntilCE(ceDate: string, todayStr: string): number {
   const today = new Date(`${todayStr}T00:00:00+07:00`);
-  const target = new Date(`${isoDate.split('T')[0]}T00:00:00+07:00`);
-  const diff = target.getTime() - today.getTime();
-  return Math.round(diff / (1000 * 60 * 60 * 24));
+  const target = new Date(`${ceDate}T00:00:00+07:00`);
+  return Math.round((target.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
 }
 
-// ── เครื่องหมาย urgency ───────────────────────────────────────────────────────
-function daysEmoji(days: number): string {
-  if (days <= 0) return '🔴 <b>เลยกำหนดแล้ว!</b>';
-  if (days === 1) return '🟠 <b>พรุ่งนี้!</b>';
-  if (days <= 3) return `🟡 อีก <b>${days} วัน</b>`;
-  return `🟢 อีก <b>${days} วัน</b>`;
+/** Milestone: D-3 (จับช่วง 2-3 วัน), D-1, D-0, D+1..D+3 และตัดทิ้งหากเลยกำหนดเกิน 7 วัน */
+function resolveReminderStage(days: number, lastStage?: string | null): string | null {
+  if (days < -7) return null; // ตัดงานเก่าที่เลยกำหนดเกิน 7 วัน
+  if (days === 3 || days === 2) return lastStage === 'd3' ? null : 'd3';
+  if (days === 1) return lastStage === 'd1' ? null : 'd1';
+  if (days === 0) return lastStage === 'd0' ? null : 'd0';
+  if (days >= -3 && days <= -1) return `overdue_${Math.abs(days)}`;
+  if (days >= -7 && days <= -4) {
+    // กรณีคร่อมวันหยุดยาวแล้วยังไม่เคยแจ้งช่วงเลยกำหนด ให้แจ้งเตือนสรุปปิดท้าย 1 ครั้งภายใน 7 วัน
+    if (lastStage && lastStage.startsWith('overdue_')) return null;
+    return 'overdue_final';
+  }
+  return null;
 }
 
-/** HTML escape ป้องกัน XSS/400 Error ใน Telegram HTML mode */
+function stageBadge(days: number): { header: string; status: string } {
+  if (days < 0) return { header: '🚨 <b>แจ้งเตือนหนังสือเลยกำหนดปฏิบัติ</b>', status: `🔴 <b>เลยกำหนดแล้ว ${Math.abs(days)} วัน</b>` };
+  if (days === 0) return { header: '🔴 <b>แจ้งเตือนหนังสือครบกำหนดวันนี้!</b>', status: '🔴 <b>ครบกำหนดวันนี้</b>' };
+  if (days === 1) return { header: '🟠 <b>แจ้งเตือนหนังสือใกล้ครบกำหนด (พรุ่งนี้)</b>', status: '🟠 <b>พรุ่งนี้ครบกำหนด!</b>' };
+  return { header: '⏰ <b>แจ้งเตือนหนังสือใกล้ครบกำหนดปฏิบัติ</b>', status: `🟡 อีก <b>${days} วัน</b>` };
+}
+
 function escapeHtml(str: string): string {
   if (!str) return '';
-  return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
 }
 
-// ── Main Handler ──────────────────────────────────────────────────────────────
+function normalizeName(str?: string | null): string {
+  return String(str || '').replace(/\s+/g, '').trim().toLowerCase();
+}
+
+function teacherFullName(t?: TeacherRow | null): string {
+  if (!t) return 'ไม่ระบุชื่อ';
+  return `${t.prefix || ''}${t.first_name || ''} ${t.last_name || ''}`.replace(/\s+/g, ' ').trim();
+}
+
+function extractLegacyForwardSender(instruction?: string | null): string | null {
+  const m = String(instruction || '').match(/^\s*\[ส่งต่อจาก\s+([^\]]+?)\]\s*:/);
+  return m?.[1]?.replace(/\s+/g, ' ').trim() || null;
+}
+
+function parseAttachmentUrls(raw: any): string[] {
+  if (Array.isArray(raw)) return raw.filter((u): u is string => typeof u === 'string' && /^https?:\/\//i.test(u.trim())).map(u => u.trim());
+  if (typeof raw === 'string' && raw.trim().startsWith('[')) {
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed)
+        ? parsed.filter((u): u is string => typeof u === 'string' && /^https?:\/\//i.test(u.trim())).map(u => u.trim())
+        : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+function buildFileLinks(doc: IncomingDocRow): { label: string; url: string }[] {
+  const files: { label: string; url: string }[] = [];
+  if (doc.file_url && /^https?:\/\//i.test(String(doc.file_url).trim())) {
+    files.push({ label: '📄 เปิดหนังสือนำ/ฉบับสั่งการ', url: String(doc.file_url).trim() });
+  }
+  parseAttachmentUrls(doc.attachment_urls).forEach((u, i) => {
+    files.push({ label: `📎 ไฟล์แนบที่ ${i + 1}`, url: u });
+  });
+  return files;
+}
+
+function buildFileKeyboardRows(files: { label: string; url: string }[], assignIdForDownload: string): any[][] {
+  const rows: any[][] = [];
+  // จำกัดปุ่ม URL สูงสุด 8 ปุ่ม (4 แถว) ป้องกัน Telegram ปฏิเสธ inline_keyboard ที่ใหญ่เกิน (ลิงก์ครบอยู่ในข้อความเสมอ)
+  const limited = files.slice(0, 8);
+  for (let i = 0; i < limited.length; i += 2) {
+    const pair = limited.slice(i, i + 2).map(f => ({ text: f.label, url: f.url }));
+    rows.push(pair);
+  }
+  if (files.length > 0) {
+    rows.push([{ text: '📎 ส่งไฟล์จริงทั้งหมดเข้าแชทนี้', callback_data: `action=asg_files&id=${assignIdForDownload}` }]);
+  }
+  return rows;
+}
+
+function statusLabelTh(status?: string | null): string {
+  if (status === 'pending') return '⏳ รอรับทราบ';
+  if (status === 'acknowledged') return '🟡 รับทราบแล้ว / รอดำเนินการ';
+  if (status === 'completed') return '✅ รายงานผลแล้ว';
+  if (status === 'closed') return '🔒 ปิดงานแล้ว';
+  return status || '-';
+}
+
+/** Rule G: ส่ง Telegram พร้อม retry 429 (<=5s), fallback ตัดปุ่มเสีย และ fallback plain text */
+async function sendTelegramSingle(token: string, chatId: string, text: string, replyMarkup?: any, attempt = 1): Promise<boolean> {
+  const url = `https://api.telegram.org/bot${token}/sendMessage`;
+  const payload: any = { chat_id: Number(chatId) || chatId, text: text.slice(0, 4000), parse_mode: 'HTML' };
+  if (replyMarkup) payload.reply_markup = replyMarkup;
+  try {
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    if (resp.ok) return true;
+    const err = await resp.json().catch(() => ({})) as any;
+    console.error(`[DEADLINE-REMINDER] Telegram error HTTP ${resp.status}:`, err);
+    if (resp.status === 429 && attempt <= 2) {
+      const retryAfter = Number(err?.parameters?.retry_after || 2);
+      if (retryAfter <= 5) {
+        await new Promise(r => setTimeout(r, (retryAfter * 1000) + 300));
+        return sendTelegramSingle(token, chatId, text, replyMarkup, attempt + 1);
+      }
+      return false;
+    }
+    if (err?.description && /BUTTON_URL_INVALID|BUTTON_DATA_INVALID/i.test(err.description) && replyMarkup) {
+      return sendTelegramSingle(token, chatId, text, undefined, attempt + 1);
+    }
+    if (err?.description && /entities|html|bad request/i.test(err.description)) {
+      const plainResp = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ chat_id: Number(chatId) || chatId, text: text.replace(/<\/?[^>]+(>|$)/g, '').slice(0, 4000) })
+      });
+      return plainResp.ok;
+    }
+    return false;
+  } catch (err) {
+    console.error('[DEADLINE-REMINDER] sendTelegram exception:', err);
+    return false;
+  }
+}
+
+/** ตรวจสถานะระงับ/ย้าย/พ้นสภาพ (รองรับทั้ง inactive จากปุ่ม "ระงับ" ใน Users.tsx และสถานะอื่นที่ไม่ใช่ active) */
+function isInactiveStatus(status?: string | null): boolean {
+  const s = String(status || '').trim().toLowerCase();
+  if (!s) return false;
+  return s !== 'active';
+}
+
+function findLinkedProfile(teacher: TeacherRow, profiles: ProfileRow[]): ProfileRow | undefined {
+  const tEmail = (teacher.email || '').trim().toLowerCase();
+  if (tEmail) {
+    const byEmail = profiles.find(p => (p.email || '').trim().toLowerCase() === tEmail);
+    if (byEmail) return byEmail;
+  }
+  const name = teacherFullName(teacher);
+  const normFull = normalizeName(name);
+  const normFirstLast = normalizeName(`${teacher.first_name || ''}${teacher.last_name || ''}`);
+  // Pass 1: จับคู่ชื่อเต็มตรงเป๊ะก่อน (กันชื่อ-สกุลคล้ายกันชนกัน)
+  const exact = profiles.find(p => normFull && normalizeName(p.display_name) === normFull);
+  if (exact) return exact;
+  // Pass 2: จับคู่จากชื่อ+สกุล
+  if (normFirstLast) {
+    return profiles.find(p => normalizeName(p.display_name).includes(normFirstLast));
+  }
+  return undefined;
+}
+
+/** Rule H: หา Telegram chat_id พร้อมบล็อกครู/บัญชีที่อยู่ในสถานะ "ระงับ" (inactive) */
+function resolveTeacherContact(
+  teacher: TeacherRow | undefined,
+  profiles: ProfileRow[],
+  fallbackName?: string | null
+): { name: string; chatId: string | null; skippedReason?: 'teacher_inactive' | 'profile_inactive' } {
+  if (teacher) {
+    const name = teacherFullName(teacher);
+    if (isInactiveStatus(teacher.status)) {
+      return { name, chatId: null, skippedReason: 'teacher_inactive' };
+    }
+    // ตรวจสถานะบัญชีใน profiles เสมอ แม้ครูจะมี teachers.telegram_chat_id (เพราะปุ่ม "ระงับ" อยู่ที่ Users.tsx)
+    const linkedProfile = findLinkedProfile(teacher, profiles);
+    if (linkedProfile && isInactiveStatus(linkedProfile.status)) {
+      return { name, chatId: null, skippedReason: 'profile_inactive' };
+    }
+    if (teacher.telegram_chat_id) return { name, chatId: String(teacher.telegram_chat_id).trim() };
+    if (linkedProfile?.telegram_chat_id) return { name, chatId: String(linkedProfile.telegram_chat_id).trim() };
+    return { name, chatId: null };
+  }
+
+  if (fallbackName) {
+    const norm = normalizeName(fallbackName);
+    const matched =
+      profiles.find(p => norm && normalizeName(p.display_name) === norm) ||
+      profiles.find(p => norm.length >= 4 && normalizeName(p.display_name).includes(norm));
+    if (matched) {
+      if (isInactiveStatus(matched.status)) {
+        return { name: fallbackName, chatId: null, skippedReason: 'profile_inactive' };
+      }
+      if (matched.telegram_chat_id) {
+        return { name: fallbackName, chatId: String(matched.telegram_chat_id).trim() };
+      }
+    }
+    return { name: fallbackName, chatId: null };
+  }
+
+  return { name: 'ไม่ระบุชื่อ', chatId: null };
+}
+
+function findTeacherByName(teachers: TeacherRow[], rawName: string): TeacherRow | undefined {
+  const norm = normalizeName(rawName);
+  if (!norm) return undefined;
+  // Pass 1: ชื่อเต็มตรงเป๊ะก่อน เพื่อกันสลับคนเมื่อนามสกุลซ้ำ
+  const exact = teachers.find(t => normalizeName(teacherFullName(t)) === norm);
+  if (exact) return exact;
+  // Pass 2: จับคู่ชื่อ+สกุล
+  return teachers.find(t => {
+    const fl = normalizeName(`${t.first_name || ''}${t.last_name || ''}`);
+    return !!fl && (norm.includes(fl) || fl.includes(norm));
+  });
+}
+
+// ── Main Handler (Rule A Universal Dual-Runtime) ─────────────────────────────
 export default async function handler(req: Request | any, res?: any): Promise<Response | void> {
+  const sendJson = (status: number, data: any) => {
+    if (res && typeof res.status === 'function') {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      return res.status(status).json(data);
+    }
+    return new Response(JSON.stringify(data), {
+      status,
+      headers: { 'Content-Type': 'application/json; charset=utf-8' }
+    });
+  };
+
   const cronSecret = process.env.CRON_SECRET;
   const authHeader = typeof req?.headers?.get === 'function'
     ? req.headers.get('authorization')
@@ -142,140 +374,458 @@ export default async function handler(req: Request | any, res?: any): Promise<Re
 
   let querySecret = req?.query?.secret || req?.query?.key;
   let isForce = req?.query?.force === 'true' || req?.query?.force === true;
+  let isDryRun = req?.query?.dryRun === 'true' || req?.query?.dryRun === true;
+  let targetChatIdOverride = req?.query?.targetChatId ? String(req.query.targetChatId).trim() : '';
+  let maxSendLimit = req?.query?.limit ? parseInt(String(req.query.limit), 10) : 0;
 
-  if (!querySecret || !isForce) {
-    try {
-      const url = new URL(req?.url || '/', 'http://localhost');
-      if (!querySecret) querySecret = url.searchParams.get('secret') || url.searchParams.get('key');
-      if (!isForce) isForce = url.searchParams.get('force') === 'true';
-    } catch { /* ignore */ }
-  }
+  try {
+    const url = new URL(req?.url || '/', 'http://localhost');
+    if (!querySecret) querySecret = url.searchParams.get('secret') || url.searchParams.get('key');
+    if (!isForce) isForce = url.searchParams.get('force') === 'true';
+    if (!isDryRun) isDryRun = url.searchParams.get('dryRun') === 'true';
+    if (!targetChatIdOverride) targetChatIdOverride = (url.searchParams.get('targetChatId') || '').trim();
+    if (!maxSendLimit && url.searchParams.get('limit')) maxSendLimit = parseInt(url.searchParams.get('limit') || '0', 10);
+  } catch { /* ignore */ }
 
   if (cronSecret && authHeader !== `Bearer ${cronSecret}` && querySecret !== cronSecret) {
-    if (res?.status) return res.status(401).json({ error: 'Unauthorized' });
-    return new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401 });
+    return sendJson(401, { error: 'Unauthorized' });
   }
 
-  // ตรวจสอบวันทำงาน (ข้ามเสาร์-อาทิตย์ และวันหยุดนักขัตฤกษ์ไทย)
   const dateInfo = getThaiDateInfo();
   const nonWorkingCheck = isNonWorkingDay();
-
-  if (!isForce && nonWorkingCheck.isNonWorking) {
+  if (!isForce && !isDryRun && nonWorkingCheck.isNonWorking) {
     console.log(`[DEADLINE-REMINDER] Skipped: ${nonWorkingCheck.reason}`);
-    const payload = {
+    return sendJson(200, {
       message: `Skipped: ${nonWorkingCheck.reason}`,
       date: dateInfo.thaiDateStr,
       isHoliday: dateInfo.isHoliday,
       holidayName: dateInfo.holidayName || null
-    };
-    if (res?.status) return res.status(200).json(payload);
-    return new Response(JSON.stringify(payload), { status: 200 });
+    });
   }
 
   try {
     const supabaseUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL;
-    const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_SERVICE_KEY || process.env.VITE_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY;
-    
+    const supabaseKey =
+      process.env.SUPABASE_SERVICE_ROLE_KEY ||
+      process.env.SUPABASE_SERVICE_KEY ||
+      process.env.VITE_SUPABASE_ANON_KEY ||
+      process.env.SUPABASE_ANON_KEY;
+
     if (!supabaseUrl || !supabaseKey) {
-      if (res?.status) return res.status(500).json({ error: 'Missing Supabase credentials' });
-      return new Response(JSON.stringify({ error: 'Missing Supabase credentials' }), { status: 500 });
+      return sendJson(500, { error: 'Missing Supabase credentials' });
     }
 
     const supabase = createClient(supabaseUrl, supabaseKey, {
       auth: { persistSession: false, autoRefreshToken: false }
     });
 
-    const { data: allSettings } = await supabase
+    const { data: settingsRows } = await supabase
       .from('settings')
-      .select('telegram_bot_token, telegram_group_id');
-
-    if (!allSettings || allSettings.length === 0) {
-      const payload = { message: 'No school settings found' };
-      if (res?.status) return res.status(200).json(payload);
-      return new Response(JSON.stringify(payload), { status: 200 });
+      .select('telegram_bot_token, school_name')
+      .limit(1);
+    const botToken = settingsRows?.[0]?.telegram_bot_token || '';
+    if (!botToken && !isDryRun) {
+      return sendJson(200, { success: false, message: 'No telegram_bot_token configured' });
     }
 
-    let totalSent = 0;
+    // 1. ดึงหนังสือที่ยังไม่ปิด และไม่ใช่ waiting_proposal (รวม status IS NULL กัน SQL NULL NOT IN ตัดตก)
+    const { data: docsRaw, error: docsErr } = await supabase
+      .from('incoming_docs')
+      .select('id, doc_number, subject, from_agency, action_deadline, status, file_url, attachment_urls')
+      .not('action_deadline', 'is', null)
+      .or('status.is.null,status.not.in.(completed,cancelled,waiting_proposal)');
 
-    for (const setting of allSettings) {
-      const { telegram_bot_token: botToken, telegram_group_id: rawGroupId } = setting;
-      if (!botToken || !rawGroupId) continue;
+    if (docsErr) {
+      console.error('[DEADLINE-REMINDER] docs query error:', docsErr);
+      return sendJson(500, { error: docsErr.message });
+    }
 
-      const centralGroupId = rawGroupId.split('|')[0]?.trim();
-      if (!centralGroupId) continue;
-      const groupIdNum = parseInt(centralGroupId);
-      if (isNaN(groupIdNum)) continue;
-
-      // ใช้วันที่ตามเวลาไทย (Bangkok) ป้องกัน 1-day offset บน Vercel UTC Server
-      const in3DaysStr = getBangkokDateStr(3);
-
-      const { data: dueDocs, error: docsError } = await supabase
-        .from('incoming_docs')
-        .select(`
-          id,
-          doc_number,
-          subject,
-          action_deadline,
-          status,
-          assigned_to,
-          assigned_user:profiles!incoming_docs_assigned_to_fkey (
-            display_name
-          )
-        `)
-        .not('action_deadline', 'is', null)
-        .lte('action_deadline', in3DaysStr)
-        .not('status', 'in', '("completed","cancelled")')
-        .order('action_deadline', { ascending: true });
-
-      if (docsError || !dueDocs || dueDocs.length === 0) continue;
-
-      for (const doc of dueDocs) {
-        const days = daysUntil(doc.action_deadline);
-        const emoji = daysEmoji(days);
-        const thaiDeadline = toThaiDate(doc.action_deadline);
-        const teacherName = (doc.assigned_user as any)?.display_name || 'ไม่ระบุผู้รับผิดชอบ';
-        const receiveNo = doc.doc_number || '-';
-
-        let msg = `⏰ <b>แจ้งเตือนหนังสือใกล้ครบกำหนดปฏิบัติ</b>\n━━━━━━━━━━━━━━━━━━━━\n\n`;
-        msg += `📌 <b>สถานะกำหนดส่ง:</b> ${emoji}\n`;
-        msg += `📄 <b>เลขรับ:</b> <code>${escapeHtml(receiveNo)}</code>\n`;
-        msg += `📝 <b>เรื่อง:</b> <b>${escapeHtml(doc.subject || '-')}</b>\n`;
-        msg += `🗓 <b>กำหนดส่ง:</b> <u>${thaiDeadline}</u>\n`;
-        msg += `🧑‍🏫 <b>ผู้รับผิดชอบ:</b> <b>${escapeHtml(teacherName)}</b>\n`;
-
-        if (days <= 0) {
-          msg += `\n❗ <b>กรุณาดำเนินการและอัปเดตสถานะในระบบด่วนค่ะ 🌸</b>`;
-        } else {
-          msg += `\n⚠️ <b>กรุณาดำเนินการให้ทันตามกำหนดเวลานะคะ 🌸</b>`;
-        }
-
-        const inlineButtons = {
-          inline_keyboard: [
-            [
-              { text: '✅ ดำเนินการแล้ว', callback_data: `action=doc_complete&id=${doc.id}` },
-              { text: '⏰ เลื่อน 3 วัน', callback_data: `action=doc_extend_3d&id=${doc.id}` }
-            ]
-          ]
-        };
-
-        await sendTelegram(botToken, groupIdNum, msg, inlineButtons);
-        totalSent++;
-        await new Promise(r => setTimeout(r, 300));
+    const todayStr = getBangkokTodayStr();
+    const eligibleDocs: { doc: IncomingDocRow; ceDate: string; days: number }[] = [];
+    for (const d of (docsRaw || []) as IncomingDocRow[]) {
+      const ceDate = normalizeDeadlineToCE(d.action_deadline || '');
+      if (!ceDate) continue;
+      const days = daysUntilCE(ceDate, todayStr);
+      // pre-filter: เฉพาะอนาคตไม่เกิน 3 วัน หรือเลยกำหนดไม่เกิน 7 วัน
+      if (days <= 3 && days >= -7) {
+        eligibleDocs.push({ doc: d, ceDate, days });
       }
     }
 
-    console.log(`[DEADLINE-REMINDER] ส่งแจ้งเตือนทั้งหมด ${totalSent} รายการ`);
-    const payload = {
-      success: true,
-      sent: totalSent,
-      timestamp: new Date().toISOString()
-    };
-    if (res?.status) return res.status(200).json(payload);
-    return new Response(JSON.stringify(payload), { status: 200 });
+    if (eligibleDocs.length === 0) {
+      return sendJson(200, { success: true, date: todayStr, dryRun: isDryRun, matchedDocs: 0, sent: 0, preview: [] });
+    }
 
+    const docIds = eligibleDocs.map(x => x.doc.id);
+
+    // 2. ดึง doc_assignments ทั้งหมดของหนังสือกลุ่มนี้ (fallback กรณียังไม่ได้รัน migration 4 คอลัมน์ใหม่)
+    let hasExtendedColumns = true;
+    let { data: allAssignsRaw, error: asgErr } = await supabase
+      .from('doc_assignments')
+      .select('id, doc_id, assignee_id, instruction, status, created_at, parent_assignment_id, forwarded_by_teacher_id, last_reminded_on, last_reminded_stage')
+      .in('doc_id', docIds);
+
+    if (asgErr && (asgErr.code === '42703' || String(asgErr.message || '').includes('parent_assignment_id') || String(asgErr.message || '').includes('last_reminded_on'))) {
+      hasExtendedColumns = false;
+      const fb = await supabase
+        .from('doc_assignments')
+        .select('id, doc_id, assignee_id, instruction, status, created_at')
+        .in('doc_id', docIds);
+      allAssignsRaw = fb.data as any;
+      asgErr = fb.error;
+    }
+
+    if (asgErr) {
+      console.error('[DEADLINE-REMINDER] assignments query error:', asgErr);
+      return sendJson(500, { error: asgErr.message });
+    }
+
+    const allAssigns = (allAssignsRaw || []) as AssignmentRow[];
+    if (allAssigns.length === 0) {
+      return sendJson(200, { success: true, date: todayStr, dryRun: isDryRun, matchedDocs: eligibleDocs.length, sent: 0, preview: [] });
+    }
+
+    const [{ data: teachersRaw }, { data: profilesRaw }] = await Promise.all([
+      supabase.from('teachers').select('id, prefix, first_name, last_name, email, telegram_chat_id, status'),
+      supabase.from('profiles').select('id, display_name, email, telegram_chat_id, status')
+    ]);
+    const teachers = (teachersRaw || []) as TeacherRow[];
+    const profiles = (profilesRaw || []) as ProfileRow[];
+    const teacherById = new Map<string, TeacherRow>(teachers.map(t => [t.id, t]));
+
+    const assignsByDoc = new Map<string, AssignmentRow[]>();
+    for (const a of allAssigns) {
+      const arr = assignsByDoc.get(a.doc_id) || [];
+      arr.push(a);
+      assignsByDoc.set(a.doc_id, arr);
+    }
+
+    const isActive = (s?: string | null) => s === 'pending' || s === 'acknowledged';
+
+    let totalSent = 0;
+    const preview: any[] = [];
+    const reminderUpdates: { id: string; stage: string }[] = [];
+
+    for (const { doc, ceDate, days } of eligibleDocs) {
+      const docAssigns = assignsByDoc.get(doc.id) || [];
+      if (docAssigns.length === 0) continue;
+
+      const byId = new Map<string, AssignmentRow>(docAssigns.map(a => [a.id, a]));
+      const parentOf = new Map<string, string>();
+      const legacyForwarderOf = new Map<string, { teacher?: TeacherRow; name: string }>();
+      const childrenOf = new Map<string, string[]>();
+
+      // สร้างต้นไม้สายงานส่งต่อ (รองรับทั้ง parent_assignment_id ใหม่ และ prefix [ส่งต่อจาก ...] เดิม)
+      for (const a of docAssigns) {
+        let pId = a.parent_assignment_id && byId.has(a.parent_assignment_id) && a.parent_assignment_id !== a.id ? a.parent_assignment_id : '';
+        if (!pId && a.forwarded_by_teacher_id) {
+          const cand = docAssigns.find(x =>
+            x.id !== a.id &&
+            x.assignee_id === a.forwarded_by_teacher_id &&
+            (!x.created_at || !a.created_at || x.created_at <= a.created_at)
+          );
+          if (cand) pId = cand.id;
+        }
+        const legacyName = extractLegacyForwardSender(a.instruction);
+        if (legacyName) {
+          const legacyTeacher = findTeacherByName(teachers, legacyName);
+          legacyForwarderOf.set(a.id, { teacher: legacyTeacher, name: legacyName });
+          if (!pId && legacyTeacher) {
+            const cand = docAssigns.find(x =>
+              x.id !== a.id &&
+              x.assignee_id === legacyTeacher.id &&
+              (!x.created_at || !a.created_at || x.created_at <= a.created_at)
+            );
+            if (cand) pId = cand.id;
+          }
+        }
+        if (pId) {
+          parentOf.set(a.id, pId);
+          const ch = childrenOf.get(pId) || [];
+          ch.push(a.id);
+          childrenOf.set(pId, ch);
+        }
+      }
+
+      // เลือกเฉพาะใบ (leaf) ที่ยัง pending/acknowledged และไม่ได้ถูกส่งต่อออกไปอีก
+      const activeLeaves = docAssigns.filter(a => isActive(a.status) && (childrenOf.get(a.id) || []).length === 0);
+      if (activeLeaves.length === 0) continue;
+
+      const files = buildFileLinks(doc);
+      const thaiDl = formatThaiDeadline(ceDate);
+      const badge = stageBadge(days);
+      const notifiedChatIdsForDoc = new Set<string>();
+
+      // บันทึกข้อมูลสำหรับสร้างการ์ดติดตามงานให้ผู้ส่งต่อไล่ขึ้นไปจนถึงหัวหน้าฝ่าย (A)
+      interface TrackerInfo {
+        key: string;
+        teacher?: TeacherRow;
+        fallbackName?: string;
+        chainAssignId: string;
+        pendingLeaves: { name: string; status: string; chain: string; isInactive?: boolean }[];
+        leafIds: string[];
+        stage: string;
+      }
+      const trackers = new Map<string, TrackerInfo>();
+      const notifiedLeafIds = new Set<string>();
+      const skippedInactive: any[] = [];
+      const stageByLeafId = new Map<string, string>();
+
+      // 2.1 ส่งการ์ดปฏิบัติงานหลักให้ผู้รับคนสุดท้าย (leaf)
+      for (const leaf of activeLeaves) {
+        const lastOn = (leaf.last_reminded_on || '').split('T')[0];
+        const stage = isForce ? (resolveReminderStage(days, null) || 'manual_test') : (lastOn === todayStr ? null : resolveReminderStage(days, leaf.last_reminded_stage));
+        if (!stage) continue;
+        stageByLeafId.set(leaf.id, stage);
+
+        // เดินสายขึ้นไปจนถึงต้นสาย (A) พร้อมป้องกัน cycle
+        const chainNodes: string[] = [];
+        const visited = new Set<string>([leaf.id]);
+        let curId: string | undefined = leaf.id;
+        while (curId) {
+          const cur = byId.get(curId);
+          if (!cur) break;
+          const curName = teacherFullName(teacherById.get(cur.assignee_id));
+          chainNodes.unshift(curName);
+          const pId = parentOf.get(curId);
+          if (pId && !visited.has(pId)) {
+            visited.add(pId);
+            curId = pId;
+          } else {
+            const lf = legacyForwarderOf.get(curId);
+            if (lf && !chainNodes.some(n => normalizeName(n) === normalizeName(lf.name))) {
+              chainNodes.unshift(lf.name);
+            }
+            break;
+          }
+        }
+        const chainText = chainNodes.length > 1 ? chainNodes.join(' → ') : '';
+
+        const leafTeacher = teacherById.get(leaf.assignee_id);
+        const contact = resolveTeacherContact(leafTeacher, profiles);
+
+        // เก็บรายชื่อผู้ส่งต่อทุกทอดไล่ขึ้นไปจนถึง A (แม้ผู้รับปลายทางถูกระงับ ก็ยังแจ้งผู้ส่งต่อเพื่อมอบหมายใหม่)
+        const addTracker = (tTeacher: TeacherRow | undefined, fName: string | undefined, refAssignId: string) => {
+          const key = tTeacher?.id || `name:${normalizeName(fName)}`;
+          if (!key || key === leaf.assignee_id) return;
+          const existing = trackers.get(key) || {
+            key,
+            teacher: tTeacher,
+            fallbackName: fName,
+            chainAssignId: refAssignId,
+            pendingLeaves: [],
+            leafIds: [],
+            stage
+          };
+          const stLabel = contact.skippedReason
+            ? '⚠️ บัญชีผู้รับถูกระงับ/ย้ายแล้ว กรุณามอบหมายใหม่'
+            : statusLabelTh(leaf.status);
+          if (!existing.pendingLeaves.some(pl => pl.name === contact.name && pl.status === stLabel)) {
+            existing.pendingLeaves.push({
+              name: contact.name,
+              status: stLabel,
+              chain: chainText,
+              isInactive: !!contact.skippedReason
+            });
+          }
+          if (!existing.leafIds.includes(leaf.id)) existing.leafIds.push(leaf.id);
+          trackers.set(key, existing);
+        };
+
+        const walkVisited = new Set<string>([leaf.id]);
+        let ancId = parentOf.get(leaf.id);
+        while (ancId && !walkVisited.has(ancId)) {
+          walkVisited.add(ancId);
+          const anc = byId.get(ancId);
+          if (!anc) break;
+          addTracker(teacherById.get(anc.assignee_id), undefined, anc.id);
+          const ancLegacy = legacyForwarderOf.get(anc.id);
+          if (ancLegacy) addTracker(ancLegacy.teacher, ancLegacy.name, anc.id);
+          ancId = parentOf.get(anc.id);
+        }
+        const leafLegacy = legacyForwarderOf.get(leaf.id);
+        if (leafLegacy) addTracker(leafLegacy.teacher, leafLegacy.name, leaf.id);
+        if (leaf.forwarded_by_teacher_id) {
+          addTracker(teacherById.get(leaf.forwarded_by_teacher_id), undefined, leaf.id);
+        }
+
+        // ถ้าครูถูกระงับ/ย้ายแล้ว (teachers.status หรือ profiles.status != active) -> ไม่ส่งเด็ดขาด!
+        if (contact.skippedReason) {
+          skippedInactive.push({
+            doc_number: doc.doc_number,
+            subject: doc.subject,
+            role: 'assignee',
+            recipient: contact.name,
+            skipped_reason: contact.skippedReason
+          });
+          continue;
+        }
+
+        const actionRow = leaf.status === 'pending'
+          ? [{ text: '✅ รับทราบงาน', callback_data: `action=acknowledge&id=${leaf.id}` }]
+          : [{ text: '📝 รายงานผลการปฏิบัติงาน', callback_data: `action=report&id=${leaf.id}` }];
+
+        const replyMarkup = {
+          inline_keyboard: [
+            ...buildFileKeyboardRows(files, leaf.id),
+            actionRow,
+            [{ text: '↪️ ส่งต่อเฉพาะบุคคล', callback_data: `action=fwd_start&id=${leaf.id}` }]
+          ]
+        };
+
+        let msg = `${badge.header}\n━━━━━━━━━━━━━━━━━━━━\n\n`;
+        msg += `📌 <b>สถานะกำหนดส่ง:</b> ${badge.status}\n`;
+        msg += `📄 <b>เลขรับ:</b> <code>${escapeHtml(doc.doc_number || '-')}</code>\n`;
+        msg += `📝 <b>เรื่อง:</b> <b>${escapeHtml(doc.subject || '-')}</b>\n`;
+        if (doc.from_agency) msg += `🏢 <b>จาก:</b> ${escapeHtml(doc.from_agency)}\n`;
+        msg += `🗓 <b>กำหนดส่ง:</b> <u>${thaiDl}</u>\n`;
+        msg += `🧑‍🏫 <b>ผู้รับผิดชอบ:</b> <b>${escapeHtml(contact.name)}</b>\n`;
+        if (leaf.instruction) msg += `📋 <b>คำสั่งการ:</b> ${escapeHtml(leaf.instruction)}\n`;
+        if (chainText) msg += `↪️ <b>สายงานส่งต่อ:</b> ${escapeHtml(chainText)}\n`;
+        if (files.length > 0) {
+          msg += `\n📎 <b>ไฟล์เอกสาร (${files.length} ไฟล์):</b>\n`;
+          msg += files.map(f => `• <a href="${escapeHtml(f.url)}">${escapeHtml(f.label)}</a>`).join('\n') + '\n';
+        }
+        msg += `\n💡 <i>หากดำเนินการเสร็จเรียบร้อยแล้ว กรุณากดปุ่ม <b>"📝 รายงานผลการปฏิบัติงาน"</b>${leaf.status === 'pending' ? ' (กดรับทราบงานก่อนแล้วรายงานผล)' : ''} เมื่อรายงานผลในระบบแล้ว ระบบจะหยุดส่งการแจ้งเตือนของหนังสือฉบับนี้โดยอัตโนมัติค่ะ 🌸</i>`;
+
+        const dedupKey = contact.chatId || '';
+        const alreadySentSameChat = !!dedupKey && notifiedChatIdsForDoc.has(dedupKey);
+        if (dedupKey) notifiedChatIdsForDoc.add(dedupKey);
+        const finalChatId = targetChatIdOverride || contact.chatId;
+
+        preview.push({
+          doc_number: doc.doc_number,
+          subject: doc.subject,
+          deadline_ce: ceDate,
+          days,
+          stage,
+          role: 'assignee',
+          recipient: contact.name,
+          has_telegram: !!contact.chatId,
+          chain: chainText || null,
+          files_count: files.length,
+          dedup_skipped: alreadySentSameChat
+        });
+
+        if (!isDryRun && finalChatId) {
+          if (alreadySentSameChat) {
+            if (!targetChatIdOverride) notifiedLeafIds.add(leaf.id);
+            continue;
+          }
+          if (maxSendLimit > 0 && totalSent >= maxSendLimit) continue;
+          const ok = await sendTelegramSingle(botToken, finalChatId, msg, replyMarkup);
+          if (ok) {
+            totalSent++;
+            if (!targetChatIdOverride) notifiedLeafIds.add(leaf.id);
+            await new Promise(r => setTimeout(r, 300));
+          }
+        }
+      }
+
+      // 2.2 ส่งการ์ดติดตามงานให้ผู้ส่งต่อไล่ขึ้นไปจนถึงหัวหน้าฝ่าย (A) — 1 ข้อความ/คน/ฉบับ
+      for (const tr of trackers.values()) {
+        const contact = resolveTeacherContact(tr.teacher, profiles, tr.fallbackName);
+        if (contact.skippedReason) {
+          skippedInactive.push({
+            doc_number: doc.doc_number,
+            subject: doc.subject,
+            role: 'tracker',
+            recipient: contact.name,
+            skipped_reason: contact.skippedReason
+          });
+          continue;
+        }
+        if (contact.chatId && notifiedChatIdsForDoc.has(contact.chatId)) continue;
+        if (contact.chatId) notifiedChatIdsForDoc.add(contact.chatId);
+
+        const hasInactiveLeaf = tr.pendingLeaves.some(pl => pl.isInactive);
+        const trackerHeader = hasInactiveLeaf
+          ? '⚠️ <b>ติดตามงานที่ส่งต่อ (ผู้รับถูกระงับ/ย้ายแล้ว)</b>'
+          : days < 0
+            ? '👀 <b>ติดตามงานที่ท่านส่งต่อ (เลยกำหนดแล้ว)</b>'
+            : '👀 <b>ติดตามงานที่ท่านส่งต่อ (ใกล้ครบกำหนด)</b>';
+        const leafSummary = tr.pendingLeaves
+          .map(pl => `• <b>${escapeHtml(pl.name)}</b> (${pl.status})${pl.chain ? `\n   <i>สายงาน: ${escapeHtml(pl.chain)}</i>` : ''}`)
+          .join('\n');
+
+        let tMsg = `${trackerHeader}\n━━━━━━━━━━━━━━━━━━━━\n\n`;
+        tMsg += `📌 <b>สถานะกำหนดส่ง:</b> ${badge.status}\n`;
+        tMsg += `📄 <b>เลขรับ:</b> <code>${escapeHtml(doc.doc_number || '-')}</code>\n`;
+        tMsg += `📝 <b>เรื่อง:</b> <b>${escapeHtml(doc.subject || '-')}</b>\n`;
+        tMsg += `🗓 <b>กำหนดส่ง:</b> <u>${thaiDl}</u>\n\n`;
+        tMsg += `👤 <b>ผู้รับผิดชอบปัจจุบัน:</b>\n${leafSummary}\n`;
+        if (files.length > 0) {
+          tMsg += `\n📎 <b>ไฟล์เอกสาร (${files.length} ไฟล์):</b>\n`;
+          tMsg += files.map(f => `• <a href="${escapeHtml(f.url)}">${escapeHtml(f.label)}</a>`).join('\n') + '\n';
+        }
+        tMsg += hasInactiveLeaf
+          ? `\n💡 <i>กรุณากดมอบหมายหรือดำเนินการแทน เพื่อให้หนังสือฉบับนี้ไม่ตกค้างนะคะ 🌸</i>`
+          : `\n💡 <i>ระบบแจ้งเพื่อติดตามความคืบหน้า และจะหยุดส่งการแจ้งเตือนฉบับนี้โดยอัตโนมัติเมื่อผู้รับผิดชอบรายงานผลเสร็จสิ้นในระบบค่ะ 🌸</i>`;
+
+        const tMarkup = files.length > 0
+          ? { inline_keyboard: buildFileKeyboardRows(files, tr.chainAssignId) }
+          : undefined;
+
+        preview.push({
+          doc_number: doc.doc_number,
+          subject: doc.subject,
+          deadline_ce: ceDate,
+          days,
+          stage: tr.stage,
+          role: 'tracker',
+          recipient: contact.name,
+          has_telegram: !!contact.chatId,
+          tracking_targets: tr.pendingLeaves.map(p => p.name),
+          files_count: files.length
+        });
+
+        const finalChatId = targetChatIdOverride || contact.chatId;
+        if (!isDryRun && finalChatId) {
+          if (maxSendLimit > 0 && totalSent >= maxSendLimit) continue;
+          const ok = await sendTelegramSingle(botToken, finalChatId, tMsg, tMarkup);
+          if (ok) {
+            totalSent++;
+            if (!targetChatIdOverride) {
+              for (const lid of tr.leafIds) notifiedLeafIds.add(lid);
+            }
+            await new Promise(r => setTimeout(r, 300));
+          }
+        }
+      }
+
+      // บันทึกเฉพาะใบที่มีการส่งแจ้งเตือนสำเร็จจริง (ไม่ว่าจะส่งถึงผู้รับหรือผู้ส่งต่อ) กันส่งซ้ำในวัน/stage เดียวกัน
+      for (const lid of notifiedLeafIds) {
+        const st = stageByLeafId.get(lid);
+        if (st) reminderUpdates.push({ id: lid, stage: st });
+      }
+      if (skippedInactive.length > 0) {
+        preview.push(...skippedInactive.map(s => ({ ...s, skipped: true })));
+      }
+    }
+
+    // 3. บันทึก last_reminded_on / last_reminded_stage (เฉพาะเมื่อมีคอลัมน์แล้วและไม่ได้อยู่ในโหมด dryRun/targetChatId)
+    if (!isDryRun && !targetChatIdOverride && hasExtendedColumns && reminderUpdates.length > 0) {
+      for (const u of reminderUpdates) {
+        await supabase
+          .from('doc_assignments')
+          .update({ last_reminded_on: todayStr, last_reminded_stage: u.stage })
+          .eq('id', u.id);
+      }
+    }
+
+    console.log(`[DEADLINE-REMINDER] date=${todayStr} dryRun=${isDryRun} extendedCols=${hasExtendedColumns} sent=${totalSent} preview=${preview.length}`);
+    return sendJson(200, {
+      success: true,
+      date: todayStr,
+      dryRun: isDryRun,
+      hasExtendedColumns,
+      matchedDocs: eligibleDocs.length,
+      totalRecipients: preview.length,
+      sent: totalSent,
+      preview
+    });
   } catch (err: any) {
     console.error('[DEADLINE-REMINDER] Error:', err);
-    if (res?.status) return res.status(500).json({ error: err.message });
-    return new Response(JSON.stringify({ error: err.message }), { status: 500 });
+    return sendJson(500, { error: err?.message || 'Internal Server Error' });
   }
 }
