@@ -16,8 +16,10 @@ import re
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -32,6 +34,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 BASE_OFFICE_URL = "https://office.phatthalung2.go.th/2569/"
 HOME_OFFICE_URL = f"{BASE_OFFICE_URL}index.php"
 DETECTED_CATEGORY = "20"
+DETECTED_CATEGORY_CONFIRMED = False
 TARGET_MODULES = [
     {"mod": "tkk4", "label": "หนังสือราชการเขต"},
     {"mod": "tkk8", "label": "ข่าวสาร/หนังสือเวียนเขต"},
@@ -58,6 +61,27 @@ log = logging.getLogger("district_watcher")
 
 
 # ─── Env Loader ─────────────────────────────────────────────────────────
+def _extract_supabase_ref(sb_url: str) -> str:
+    m = re.match(r"^https?://([a-z0-9-]+)\.supabase\.co\b", (sb_url or "").strip().lower())
+    return m.group(1) if m else ""
+
+
+def _jwt_matches_supabase_url(token: str, sb_url: str) -> bool:
+    expected_ref = _extract_supabase_ref(sb_url)
+    if not expected_ref or not token or not token.startswith("eyJ") or token.count(".") != 2:
+        return True
+    try:
+        payload = token.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        data = json.loads(base64.urlsafe_b64decode(payload))
+        token_ref = str(data.get("ref") or "").strip().lower()
+        if token_ref and token_ref != expected_ref:
+            return False
+    except Exception:
+        return True
+    return True
+
+
 def load_supabase_config(custom_env_file: Optional[str] = None) -> Dict[str, str]:
     sb_url = os.getenv("SUPABASE_URL") or os.getenv("VITE_SUPABASE_URL") or ""
     service_key = os.getenv("SUPABASE_SERVICE_ROLE_KEY") or ""
@@ -68,7 +92,13 @@ def load_supabase_config(custom_env_file: Optional[str] = None) -> Dict[str, str
     if custom_env_file:
         env_files = [str(Path(custom_env_file) if Path(custom_env_file).is_absolute() else (PROJECT_ROOT / custom_env_file))]
     else:
-        env_files = [str(PROJECT_ROOT / ".env.watcher.local")] + sorted(glob.glob(str(PROJECT_ROOT / ".env*")))
+        raw_files = [str(PROJECT_ROOT / ".env.watcher.local")] + sorted(glob.glob(str(PROJECT_ROOT / ".env*")))
+        env_files = [
+            f
+            for f in raw_files
+            if not re.search(r"\.env\.school\d+", Path(f).name.lower())
+            and Path(f).name.lower() not in (".env.example", ".env.preview.local", ".env.test")
+        ]
     for f in env_files:
         if not Path(f).exists():
             continue
@@ -76,6 +106,20 @@ def load_supabase_config(custom_env_file: Optional[str] = None) -> Dict[str, str
             text = Path(f).read_text(encoding="utf-8", errors="ignore")
         except Exception:
             continue
+        file_sb_url = ""
+        for k in ("SUPABASE_URL", "VITE_SUPABASE_URL"):
+            m = re.search(rf"^{k}\s*=\s*([^\r\n]+)", text, re.M)
+            if m:
+                val = m.group(1).strip().strip('"').strip("'")
+                if val.startswith("http"):
+                    file_sb_url = val
+                    break
+        # ป้องกันการดึง key / gas_url / allowed_chats ข้ามโรงเรียนจากไฟล์ env ของโปรเจกต์อื่น
+        if file_sb_url and sb_url and file_sb_url.rstrip("/") != sb_url.rstrip("/"):
+            log.warning("ข้ามไฟล์ %s เนื่องจาก SUPABASE_URL ไม่ตรงกับโปรเจกต์หลัก", Path(f).name)
+            continue
+        if not sb_url and file_sb_url:
+            sb_url = file_sb_url
         if not gas_url:
             m_gas = re.search(r"^(?:VITE_GAS_URL|GAS_URL)\s*=\s*([^\r\n]+)", text, re.M)
             if m_gas:
@@ -84,28 +128,27 @@ def load_supabase_config(custom_env_file: Optional[str] = None) -> Dict[str, str
             m_ac = re.search(r"^ALLOWED_TELEGRAM_CHATS\s*=\s*([^\r\n]+)", text, re.M)
             if m_ac:
                 allowed_env_chats = m_ac.group(1).strip().strip('"').strip("'")
-        if not sb_url:
-            for k in ("SUPABASE_URL", "VITE_SUPABASE_URL"):
-                m = re.search(rf"^{k}\s*=\s*([^\r\n]+)", text, re.M)
-                if m:
-                    val = m.group(1).strip().strip('"').strip("'")
-                    if val.startswith("http"):
-                        sb_url = val
-                        break
         if not service_key:
             m_srv = re.search(r"^SUPABASE_SERVICE_ROLE_KEY\s*=\s*([^\r\n]+)", text, re.M)
             if m_srv:
                 val = m_srv.group(1).strip().strip('"').strip("'")
                 if len(val) > 20:
-                    service_key = val
+                    if _jwt_matches_supabase_url(val, sb_url):
+                        service_key = val
+                    else:
+                        log.warning("ข้าม SUPABASE_SERVICE_ROLE_KEY ใน %s เนื่องจาก ref ไม่ตรงกับ %s", Path(f).name, sb_url)
         if not anon_key:
             for k in ("VITE_SUPABASE_ANON_KEY", "SUPABASE_ANON_KEY"):
                 m = re.search(rf"^{k}\s*=\s*([^\r\n]+)", text, re.M)
                 if m:
                     val = m.group(1).strip().strip('"').strip("'")
-                    if len(val) > 20:
+                    if len(val) > 20 and _jwt_matches_supabase_url(val, sb_url):
                         anon_key = val
                         break
+
+    if service_key and not _jwt_matches_supabase_url(service_key, sb_url):
+        log.warning("ไม่ใช้ SUPABASE_SERVICE_ROLE_KEY เนื่องจาก ref ไม่ตรงกับ %s", sb_url)
+        service_key = ""
 
     sb_key = service_key or anon_key
     return {"url": sb_url.rstrip("/"), "key": sb_key, "gas_url": gas_url, "allowed_env_chats": allowed_env_chats}
@@ -428,9 +471,84 @@ def fetch_tkk8_popup_links(context, popup_href: str) -> List[Dict[str, str]]:
 
 
 # ─── Web Scraping & Archiving on My Office ──────────────────────────────
+THAI_DIGITS_TRANS = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
+
+
+def normalize_doc_no(val: Any) -> str:
+    s = str(val or "").translate(THAI_DIGITS_TRANS)
+    return re.sub(r"\s+", "", s).lower()
+
+
+def collect_active_external_ids_on_page(page, mod: str) -> tuple[set[str], bool]:
+    """เก็บ external_id ทั้งหมดที่ยังค้างอยู่บนหน้าเว็บเขตของแฟ้ม mod (ไม่จำกัด 10 แถว) พร้อมเช็กการแบ่งหน้า"""
+    body_text = page.inner_text("body")
+    if "เข้าสู่ระบบ" in body_text and "แฟ้มหนังสือราชการ" not in body_text and "เข้าใหม่" not in body_text:
+        raise RuntimeError("Session เว็บเขตหมดอายุ กรุณาล็อกอินในหน้าต่าง Chrome (My Office เขต 2) อีกครั้ง")
+
+    data = page.evaluate(
+        """(mod) => {
+            const ids = [];
+            const forms = document.querySelectorAll(`form[action*="name=${mod}"][action*="file=comment"]`);
+            for (const form of Array.from(forms)) {
+                const action = form.getAttribute('action') || '';
+                const idMatch = action.match(/id=(\\d+)/);
+                if (!idMatch) continue;
+                const yearInput = form.querySelector('input[name="YEAR"]');
+                const yearVal = (yearInput && yearInput.value ? yearInput.value.trim() : '') || '2569';
+                ids.push(mod === 'tkk4' ? `${yearVal}_${idMatch[1]}` : `${mod}_${yearVal}_${idMatch[1]}`);
+            }
+            const hasMorePages = Array.from(document.querySelectorAll('a')).some(a => {
+                const href = a.getAttribute('href') || '';
+                const txt = (a.innerText || '').trim();
+                return /[?&](?:page|start|p)=([2-9]|\\d{2,})/i.test(href) || /^(ถัดไป|next|»|>>)$/i.test(txt);
+            });
+            return { ids, hasMorePages };
+        }""",
+        mod,
+    )
+    return set(data.get("ids") or []), bool(data.get("hasMorePages"))
+
+
+def find_matching_incoming_docs(sb: SupabaseRest, rows: List[Dict[str, Any]]) -> Dict[str, str]:
+    """จับคู่แถวใน district_doc_queue กับ incoming_docs ที่ลงรับไว้แล้ว (เช็ก external_id และ sender_doc_number)"""
+    if not rows:
+        return {}
+    inc_rows = sb.select("incoming_docs", "select=id,remark&order=created_at.desc&limit=500")
+    by_ext_id: Dict[str, str] = {}
+    by_sender_no: Dict[str, str] = {}
+    for inc in inc_rows:
+        inc_id = inc.get("id")
+        rem_raw = inc.get("remark")
+        if not inc_id or not rem_raw:
+            continue
+        try:
+            rem = json.loads(rem_raw) if isinstance(rem_raw, str) else rem_raw
+            if not isinstance(rem, dict):
+                continue
+        except Exception:
+            continue
+        ext_id = str(rem.get("external_id") or "").strip()
+        if ext_id and ext_id not in by_ext_id:
+            by_ext_id[ext_id] = inc_id
+        s_no = normalize_doc_no(rem.get("sender_doc_number"))
+        if len(s_no) >= 4 and "/" in s_no and s_no not in by_sender_no:
+            by_sender_no[s_no] = inc_id
+
+    matches: Dict[str, str] = {}
+    for r in rows:
+        ext_id = str(r.get("external_id") or "").strip()
+        if ext_id and ext_id in by_ext_id:
+            matches[r["id"]] = by_ext_id[ext_id]
+            continue
+        d_no = normalize_doc_no(r.get("doc_number"))
+        if len(d_no) >= 4 and "/" in d_no and d_no in by_sender_no:
+            matches[r["id"]] = by_sender_no[d_no]
+    return matches
+
+
 def detect_school_category_and_pending(page) -> tuple[str, set[str]]:
     """อ่านหน้าแรก index.php เพื่อตรวจรหัส category ของโรงเรียนและแฟ้มที่มีหนังสือรอดำเนินการจริง"""
-    global DETECTED_CATEGORY
+    global DETECTED_CATEGORY, DETECTED_CATEGORY_CONFIRMED
     page.goto(HOME_OFFICE_URL, wait_until="domcontentloaded", timeout=45000)
     page.wait_for_timeout(500)
 
@@ -457,11 +575,14 @@ def detect_school_category_and_pending(page) -> tuple[str, set[str]]:
     )
     if info.get("cat"):
         DETECTED_CATEGORY = str(info["cat"])
+        DETECTED_CATEGORY_CONFIRMED = True
     return DETECTED_CATEGORY, set(info.get("pendingMods") or [])
 
 
-def scrape_district_docs(page, context=None) -> List[Dict[str, Any]]:
+def scrape_district_docs_with_state(page, context=None) -> tuple[List[Dict[str, Any]], Dict[str, set[str]], set[str]]:
     all_items: List[Dict[str, Any]] = []
+    active_ids_by_mod: Dict[str, set[str]] = {}
+    truncated_mods: set[str] = set()
     cat_id, pending_mods = detect_school_category_and_pending(page)
 
     for m_cfg in TARGET_MODULES:
@@ -473,9 +594,10 @@ def scrape_district_docs(page, context=None) -> List[Dict[str, Any]]:
         page.goto(mod_url, wait_until="domcontentloaded", timeout=45000)
         page.wait_for_timeout(600)
 
-        body_text = page.inner_text("body")
-        if "เข้าสู่ระบบ" in body_text and "แฟ้มหนังสือราชการ" not in body_text and "เข้าใหม่" not in body_text:
-            raise RuntimeError("Session เว็บเขตหมดอายุ กรุณาล็อกอินในหน้าต่าง Chrome (My Office เขต 2) อีกครั้ง")
+        active_ids, has_more_pages = collect_active_external_ids_on_page(page, mod)
+        active_ids_by_mod[mod] = active_ids
+        if has_more_pages:
+            truncated_mods.add(mod)
 
         if mod == "tkk8":
             items = page.evaluate(
@@ -580,17 +702,221 @@ def scrape_district_docs(page, context=None) -> List[Dict[str, Any]]:
             it["attachment_urls"] = full_links[1:] if len(full_links) > 1 else []
             all_items.append(it)
 
-    return all_items
+    return all_items, active_ids_by_mod, truncated_mods
 
 
-def click_archive_on_district_web(page, external_id: str) -> bool:
-    mod, _, doc_id = parse_external_id(external_id)
-    if not DETECTED_CATEGORY or DETECTED_CATEGORY == "20":
+def scrape_district_docs(page, context=None) -> List[Dict[str, Any]]:
+    items, _, _ = scrape_district_docs_with_state(page, context)
+    return items
+
+
+def reconcile_pending_docs(
+    sb: SupabaseRest,
+    page=None,
+    pre_scraped_active: Optional[Dict[str, set[str]]] = None,
+    truncated_mods: Optional[set[str]] = None,
+) -> tuple[int, int, Optional[str]]:
+    """ซิงค์รายการ pending_review กับ incoming_docs และเว็บเขตจริง เพื่อตัดหนังสือที่ลงรับ/จัดเก็บเองหน้าเว็บแล้ว"""
+    pending_rows = sb.select("district_doc_queue", "select=id,external_id,doc_number,subject&status=eq.pending_review")
+    if not pending_rows:
+        return 0, 0, None
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    db_matches = find_matching_incoming_docs(sb, pending_rows)
+    matched_db_count = 0
+    remaining: List[Dict[str, Any]] = []
+    for row in pending_rows:
+        inc_id = db_matches.get(row["id"])
+        if inc_id:
+            sb.update(
+                "district_doc_queue",
+                f"id=eq.{row['id']}",
+                {"status": "proposed", "incoming_doc_id": inc_id, "error_message": None, "updated_at": now_iso},
+            )
+            log.info("ตัดรายการค้างรอตรวจ (%s) เนื่องจากพบลงรับไว้ใน incoming_docs แล้ว (%s)", row.get("external_id"), inc_id)
+            matched_db_count += 1
+        else:
+            remaining.append(row)
+
+    archived_web_count = 0
+    web_warn: Optional[str] = None
+    if not remaining:
+        return matched_db_count, archived_web_count, web_warn
+
+    active_by_mod: Dict[str, set[str]] = dict(pre_scraped_active or {})
+    trunc: set[str] = set(truncated_mods or set())
+    needed_mods = {parse_external_id(r.get("external_id", ""))[0] for r in remaining}
+    missing_mods = sorted(m for m in needed_mods if m not in active_by_mod)
+
+    if missing_mods and page is not None:
         try:
-            detect_school_category_and_pending(page)
-        except Exception:
-            pass
+            cat_id = DETECTED_CATEGORY
+            if not DETECTED_CATEGORY_CONFIRMED:
+                cat_id, _ = detect_school_category_and_pending(page)
+            if DETECTED_CATEGORY_CONFIRMED and cat_id:
+                for mod in missing_mods:
+                    mod_url = f"{BASE_OFFICE_URL}index.php?name={mod}&category={cat_id}"
+                    page.goto(mod_url, wait_until="domcontentloaded", timeout=45000)
+                    page.wait_for_timeout(500)
+                    active_ids, has_more_pages = collect_active_external_ids_on_page(page, mod)
+                    active_by_mod[mod] = active_ids
+                    if has_more_pages:
+                        trunc.add(mod)
+            else:
+                web_warn = "ยังไม่ทราบรหัส category ของโรงเรียนบนเว็บเขต จึงข้ามการตรวจลบจากเว็บเขตชั่วคราว"
+        except Exception as e:
+            log.warning("ซิงค์สถานะรายการค้างกับเว็บเขตไม่สำเร็จ: %s", e)
+            web_warn = f"ไม่สามารถตรวจสถานะล่าสุดบนเว็บเขตได้ชั่วคราว ({e})"
+
+    for row in remaining:
+        ext_id = str(row.get("external_id") or "")
+        mod, _, _ = parse_external_id(ext_id)
+        if mod not in active_by_mod or mod in trunc:
+            continue
+        if ext_id not in active_by_mod[mod]:
+            sb.update(
+                "district_doc_queue",
+                f"id=eq.{row['id']}",
+                {"status": "ignored", "error_message": None, "updated_at": now_iso},
+            )
+            log.info("ตัดรายการค้างรอตรวจ (%s) เนื่องจากไม่พบบนเว็บเขตแล้ว (ถูกจัดเก็บบนหน้าเว็บ)", ext_id)
+            archived_web_count += 1
+
+    return matched_db_count, archived_web_count, web_warn
+
+
+class _ArchiveFormParser(HTMLParser):
+    """Parse <form> blocks including legacy HTML without spaces between attributes."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.forms: List[Dict[str, Any]] = []
+        self._current: Optional[Dict[str, Any]] = None
+
+    def handle_starttag(self, tag: str, attrs: List[tuple[str, Optional[str]]]) -> None:
+        t = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        if t == "form":
+            self._current = {"action": attr_map.get("action", ""), "method": attr_map.get("method", "post").lower(), "inputs": []}
+        elif t == "input" and self._current is not None:
+            self._current["inputs"].append(attr_map)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "form" and self._current is not None:
+            self.forms.append(self._current)
+            self._current = None
+
+
+def _is_login_html(html_text: str) -> bool:
+    return bool(
+        re.search(r'<input[^>]*type=["\']?password["\']?', html_text, re.I)
+        or re.search(r'action=["\'][^"\']*file=login', html_text, re.I)
+    )
+
+
+def _find_archive_form(html_text: str, mod: str, doc_id: str) -> tuple[Optional[Dict[str, Any]], int]:
+    parser = _ArchiveFormParser()
+    parser.feed(html_text)
+    mod_re = re.compile(rf"(?:^|[?&])name={re.escape(mod)}(?:&|$)", re.I)
+    id_re = re.compile(rf"(?:^|[?&])id={re.escape(doc_id)}(?:&|$)", re.I)
+    for form in parser.forms:
+        action = form.get("action") or ""
+        if mod_re.search(action) and id_re.search(action):
+            return form, len(parser.forms)
+    return None, len(parser.forms)
+
+
+def _detect_category_via_http(sess: requests.Session) -> Optional[str]:
+    global DETECTED_CATEGORY, DETECTED_CATEGORY_CONFIRMED
+    r = sess.get(HOME_OFFICE_URL, verify=False, timeout=20)
+    r.raise_for_status()
+    if _is_login_html(r.text):
+        raise RuntimeError("Session เว็บเขตหมดอายุ กรุณาล็อกอินในหน้าต่าง Chrome (My Office เขต 2) อีกครั้ง")
+    m = re.search(r"category=(\d+)", r.text, re.I)
+    if m:
+        DETECTED_CATEGORY = m.group(1)
+        DETECTED_CATEGORY_CONFIRMED = True
+        return DETECTED_CATEGORY
+    return None
+
+
+def click_archive_on_district_web(page, external_id: str, context=None) -> bool:
+    mod, _, doc_id = parse_external_id(external_id)
+    ctx = context or (page.context if page is not None else None)
+    sess = requests.Session()
+    sess.headers.update({"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"})
+    if ctx is not None:
+        for c in ctx.cookies():
+            sess.cookies.set(c["name"], c["value"], domain=c.get("domain") or None, path=c.get("path") or "/")
+
+    if not DETECTED_CATEGORY_CONFIRMED:
+        try:
+            _detect_category_via_http(sess)
+        except Exception as cat_err:
+            log.warning("ตรวจ category ผ่าน HTTP ไม่สำเร็จ: %s", cat_err)
+            if page is not None:
+                detect_school_category_and_pending(page)
+
+    if not DETECTED_CATEGORY_CONFIRMED or not DETECTED_CATEGORY:
+        raise RuntimeError("ไม่สามารถระบุรหัส category ของโรงเรียนบนเว็บเขตได้")
+
     mod_url = f"{BASE_OFFICE_URL}index.php?name={mod}&category={DETECTED_CATEGORY}"
+    # 1) Primary path: HTTP GET -> POST form -> verify gone (fast, immune to Chrome renderer hangs/JS dialogs)
+    try:
+        r_get = sess.get(mod_url, verify=False, timeout=20)
+        r_get.raise_for_status()
+        if _is_login_html(r_get.text):
+            raise RuntimeError("Session เว็บเขตหมดอายุ กรุณาล็อกอินในหน้าต่าง Chrome (My Office เขต 2) อีกครั้ง")
+
+        form, total_forms = _find_archive_form(r_get.text, mod, doc_id)
+        if form is None:
+            log.warning(
+                "ไม่พบปุ่มจัดเก็บสำหรับ %s ID %s บนเว็บเขต (cat=%s, html_len=%d, total_forms=%d)",
+                mod,
+                doc_id,
+                DETECTED_CATEGORY,
+                len(r_get.text),
+                total_forms,
+            )
+            return False
+
+        form_data: Dict[str, str] = {}
+        submit_added = False
+        for inp in form["inputs"]:
+            i_type = (inp.get("type") or "text").lower()
+            i_name = inp.get("name") or ""
+            i_val = inp.get("value") or ""
+            if not i_name:
+                continue
+            if i_type == "submit":
+                if "จัดเก็บ" in i_val or not submit_added:
+                    form_data[i_name] = i_val or "จัดเก็บ"
+                    submit_added = True
+            else:
+                form_data[i_name] = i_val
+        if not submit_added:
+            form_data["submit"] = "จัดเก็บ"
+
+        post_url = urllib.parse.urljoin(mod_url, form["action"])
+        r_post = sess.post(post_url, data=form_data, headers={"Referer": mod_url}, verify=False, timeout=20)
+        r_post.raise_for_status()
+
+        # Verify that the item actually disappeared from the pending list
+        r_verify = sess.get(mod_url, verify=False, timeout=20)
+        r_verify.raise_for_status()
+        still_there, _ = _find_archive_form(r_verify.text, mod, doc_id)
+        if still_there is None:
+            log.info("จัดเก็บบนเว็บเขตสำหรับ %s ID %s (cat=%s) สำเร็จและยืนยันผลแล้ว (HTTP)", mod, doc_id, DETECTED_CATEGORY)
+            return True
+        log.warning("HTTP POST จัดเก็บแล้วแต่ยังพบ %s ID %s (cat=%s) กำลังลองคลิกผ่าน Chrome สำรอง...", mod, doc_id, DETECTED_CATEGORY)
+    except RuntimeError:
+        raise
+    except Exception as http_err:
+        log.warning("จัดเก็บผ่าน HTTP ไม่สำเร็จ (%s) กำลังลองคลิกผ่าน Chrome สำรอง...", http_err)
+
+    # 2) Fallback path: Playwright browser click + verify
+    if page is None:
+        raise RuntimeError(f"จัดเก็บบนเว็บเขตไม่สำเร็จสำหรับ {mod} ID {doc_id}")
     for attempt in range(2):
         try:
             page.goto(mod_url, wait_until="domcontentloaded", timeout=45000)
@@ -599,18 +925,29 @@ def click_archive_on_district_web(page, external_id: str) -> bool:
             if attempt == 1:
                 raise
             time.sleep(2)
-    page.wait_for_timeout(500)
 
     selector = f'form[action*="name={mod}"][action*="id={doc_id}"] input[type="submit"][value="จัดเก็บ"]'
     btn = page.locator(selector).first
-    if btn.count() == 0:
-        log.warning("ไม่พบปุ่มจัดเก็บสำหรับ %s ID %s บนเว็บเขต (อาจถูกจัดเก็บไปแล้ว)", mod, doc_id)
+    try:
+        btn.wait_for(state="attached", timeout=8000)
+    except Exception:
+        html_now = page.content()
+        if _is_login_html(html_now):
+            raise RuntimeError("Session เว็บเขตหมดอายุ กรุณาล็อกอินในหน้าต่าง Chrome (My Office เขต 2) อีกครั้ง")
+        log.warning("ไม่พบปุ่มจัดเก็บสำหรับ %s ID %s บนเว็บเขต (cat=%s, url=%s, html_len=%d)", mod, doc_id, DETECTED_CATEGORY, page.url, len(html_now))
         return False
 
     btn.click()
     page.wait_for_load_state("domcontentloaded", timeout=15000)
-    page.wait_for_timeout(500)
-    log.info("คลิกปุ่ม 'จัดเก็บ' บนเว็บเขตสำหรับ %s ID %s สำเร็จ", mod, doc_id)
+    page.wait_for_timeout(700)
+
+    r_verify2 = sess.get(mod_url, verify=False, timeout=20)
+    if r_verify2.ok and not _is_login_html(r_verify2.text):
+        still_there2, _ = _find_archive_form(r_verify2.text, mod, doc_id)
+        if still_there2 is not None:
+            raise RuntimeError(f"คลิกปุ่มจัดเก็บแล้วแต่ยังพบ {mod} ID {doc_id} ค้างบนเว็บเขต")
+
+    log.info("คลิกปุ่ม 'จัดเก็บ' บนเว็บเขตสำหรับ %s ID %s (cat=%s) สำเร็จและยืนยันผลแล้ว", mod, doc_id, DETECTED_CATEGORY)
     return True
 
 
@@ -801,7 +1138,8 @@ def sync_district_docs(sb: SupabaseRest, context, page, force_notify: bool = Fal
     bot_token = ctx_data["bot_token"]
     target_chats = [reply_chat_id] if reply_chat_id else ctx_data["allowed_chats"]
 
-    docs = scrape_district_docs(page, context)
+    docs, active_ids_by_mod, truncated_mods = scrape_district_docs_with_state(page, context)
+    reconcile_pending_docs(sb, page=page, pre_scraped_active=active_ids_by_mod, truncated_mods=truncated_mods)
     existing_rows = sb.select("district_doc_queue", "select=external_id")
     existing_ids = {r["external_id"] for r in existing_rows}
 
@@ -874,10 +1212,21 @@ def process_pending_actions(sb: SupabaseRest, context, page) -> None:
         cid = r_cmd.get("requested_by_chat_id")
         if not cid:
             continue
+        matched_db, archived_web, web_warn = reconcile_pending_docs(sb, page=page)
+        cleaned_total = matched_db + archived_web
         pending_rows = sb.select("district_doc_queue", "select=*&status=eq.pending_review&order=created_at.desc&limit=10")
         if not pending_rows:
-            send_telegram_message(bot_token, cid, "✅ ขณะนี้ไม่มีหนังสือค้างรอตรวจในระบบค่ะ")
+            note = f" (ตัดรายการที่ลงรับ/จัดเก็บบนเว็บแล้ว {cleaned_total} ฉบับ)" if cleaned_total > 0 else ""
+            warn_txt = f"\n⚠️ {html.escape(web_warn)}" if web_warn else ""
+            send_telegram_message(bot_token, cid, f"✅ ขณะนี้ไม่มีหนังสือค้างรอตรวจในระบบค่ะ{note}{warn_txt}")
         else:
+            if cleaned_total > 0 or web_warn:
+                parts = []
+                if cleaned_total > 0:
+                    parts.append(f"🧹 ซิงค์สถานะแล้ว: ซ่อนรายการที่ลงรับ/จัดเก็บบนเว็บแล้ว <b>{cleaned_total}</b> ฉบับ (คงเหลือรอตรวจ {len(pending_rows)} ฉบับ)")
+                if web_warn:
+                    parts.append(f"⚠️ {html.escape(web_warn)}")
+                send_telegram_message(bot_token, cid, "\n".join(parts))
             for p_row in pending_rows:
                 msg_text, kb = build_review_card(p_row, "ค้างรอตรวจ")
                 send_telegram_message(bot_token, cid, msg_text, kb)
@@ -906,6 +1255,20 @@ def process_pending_actions(sb: SupabaseRest, context, page) -> None:
     for row in accept_reqs:
         cid = row.get("requested_by_chat_id")
         try:
+            existing_match = find_matching_incoming_docs(sb, [row]).get(row["id"])
+            if existing_match:
+                sb.update(
+                    "district_doc_queue",
+                    f"id=eq.{row['id']}",
+                    {"status": "proposed", "incoming_doc_id": existing_match, "error_message": None, "updated_at": datetime.now(timezone.utc).isoformat()},
+                )
+                send_telegram_message(
+                    bot_token,
+                    cid,
+                    f"ℹ️ หนังสือ <b>{html.escape(str(row.get('doc_number') or '-'))}</b> ถูกลงรับไว้ในระบบแล้วค่ะ ข้ามการลงรับซ้ำให้นะคะ",
+                )
+                continue
+
             now_be = datetime.now().year + 543
             now_date = datetime.now().strftime("%Y-%m-%d")
             now_time = datetime.now().strftime("%H:%M")
@@ -986,10 +1349,10 @@ def process_pending_actions(sb: SupabaseRest, context, page) -> None:
             archived = False
             archive_warn = ""
             try:
-                archived = click_archive_on_district_web(page, row["external_id"])
+                archived = click_archive_on_district_web(page, row["external_id"], context=context)
             except Exception as arch_err:
-                log.warning("กดจัดเก็บบนเว็บเขตไม่สำเร็จ (Timeout/ช้า): %s", arch_err)
-                archive_warn = "⚠️ เว็บเขตตอบสนองช้า ยังไม่ได้กดจัดเก็บบนเว็บเขตให้อัตโนมัติ"
+                log.warning("กดจัดเก็บบนเว็บเขตไม่สำเร็จ: %s", arch_err)
+                archive_warn = f"⚠️ ยังไม่ได้จัดเก็บบนเว็บเขตให้อัตโนมัติ ({html.escape(str(arch_err))})"
 
             sb.update(
                 "district_doc_queue",
@@ -1163,7 +1526,7 @@ def process_pending_actions(sb: SupabaseRest, context, page) -> None:
     for row in ignore_reqs:
         cid = row.get("requested_by_chat_id")
         try:
-            archived = click_archive_on_district_web(page, row["external_id"])
+            archived = click_archive_on_district_web(page, row["external_id"], context=context)
             sb.update(
                 "district_doc_queue",
                 f"id=eq.{row['id']}",
